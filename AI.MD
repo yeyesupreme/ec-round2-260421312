@@ -24,7 +24,7 @@
 | 8 | 2026-11-11 | `README.md`、`COST.md` | README 结构与采购清单模板 | 采用 | 人工核对与任务书 5.1／5.3 条款一致 | — |
 | 9 | 2026-11-13 | `Core/Src/main.c` | T1 单路舵机：`Servo_t` 结构体、参数宏段、角度→脉宽线性映射、每 20 ms 限速推进；删除按键与蓝灯闪烁逻辑 | 采用 | Debug 零警告（FLASH 16108 B）；烧录校验通过 | `abc88de` |
 | 10 | 2026-11-13 | `.ioc`、`Core/Src/tim.c`、`Core/Src/main.c` | 迁移到 TIM3 四通道（PA6/PA7/PB0/PB1），由 CubeMX 脚本模式（`config load` + `project generate`）重新生成；主循环改为四路统一角度 | 采用 | Debug/Release 双预设零警告（FLASH 16396 B / 12216 B）；烧录校验通过；四路实机已于 2026-11-14 验证（见下方验证记录） | `8822b98` |
-| 11 | 2026-11-14 | `Core/Src/main.c` | T3 四路独立输出：`Servo_t` 增加 `dir`/`trim_us`/`home_deg`/`limit_min_deg`/`limit_max_deg`；新增 `Servo_SetJointAngle()`（先软限位钳位再换算脉宽）、`Servo_HomeAll()` 上电回零、`Servo_AllSettled()` 到位判定；三姿态演示表四路角度互不相同 | 采用 | 编译并烧录成功；**实机现象：四路舵机各自摆到不同角度、互不跟随，动作平滑无猛甩/啸叫**（2026-11-14） | 本次提交 |
+| 11 | 2026-11-14 | `Core/Src/main.c` | T3 四路独立输出：`Servo_t` 增加 `dir`/`trim_us`/`home_deg`/`limit_min_deg`/`limit_max_deg`；新增 `Servo_SetJointAngle()`（先软限位钳位再换算脉宽）、`Servo_HomeAll()` 上电回零、`Servo_AllSettled()` 到位判定；三姿态演示表四路角度互不相同 | 采用 | 编译并烧录成功；**实机现象：四路舵机各自摆到不同角度、互不跟随，动作平滑无猛甩/啸叫**（2026-11-14） | `e870135` |
 
 ## 三、未采用的部分
 
