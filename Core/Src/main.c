@@ -31,18 +31,24 @@
 /* USER CODE BEGIN PTD */
 
 /**
-  * @brief 一路舵机的参数与运行状态
-  * @note  把"哪路定时器 / 哪个通道 / 行程范围 / 当前与目标脉宽"打包，
-  *        扩到四路时只是数组长度不同，控制代码一行都不用改。
+  * @brief 一路舵机的机械参数与运行状态
+  * @note  把"定时器/通道/方向/零位微调/软限位/电气行程"全部收进结构体，
+  *        四路之间的差异只体现在下面那张初始化表里，控制逻辑对四路完全一致。
+  *        这同时是 T1「参数集中在宏/结构体」与 T3「零位、方向、软限位可配」的落点。
   */
 typedef struct
 {
-  TIM_HandleTypeDef *htim;          /* 所属定时器句柄 */
-  uint32_t           channel;       /* 通道号：TIM_CHANNEL_x */
-  uint16_t           pulse_min;     /* 下限脉宽 µs */
-  uint16_t           pulse_max;     /* 上限脉宽 µs */
-  uint16_t           pulse_target;  /* 目标脉宽 µs */
-  uint16_t           pulse_now;     /* 当前已输出脉宽 µs */
+  TIM_HandleTypeDef *htim;           /* 所属定时器句柄 */
+  uint32_t           channel;        /* 通道号：TIM_CHANNEL_x */
+  int8_t             dir;            /* 方向：+1 角增大则脉宽增大；-1 反向（关节装反时用） */
+  int16_t            trim_us;        /* 零位微调，补偿舵盘齿对不齐，典型 ±60µs */
+  float              home_deg;       /* 回零目标角（关节角，°） */
+  float              limit_min_deg;  /* 软限位下限（关节角，°） */
+  float              limit_max_deg;  /* 软限位上限（关节角，°） */
+  uint16_t           pulse_min;      /* 舵机电气行程下限 µs */
+  uint16_t           pulse_max;      /* 舵机电气行程上限 µs */
+  uint16_t           pulse_target;   /* 目标脉宽 µs */
+  uint16_t           pulse_now;      /* 当前已输出脉宽 µs */
 } Servo_t;
 
 /* USER CODE END PTD */
@@ -59,11 +65,19 @@ typedef struct
 #define SERVO_PULSE_MIN_US     500U     /* 行程下限脉宽 */
 #define SERVO_PULSE_MAX_US     2500U    /* 行程上限脉宽 */
 #define SERVO_PULSE_MID_US     1500U    /* 中位脉宽 */
-#define SERVO_ANGLE_MIN_DEG    0.0f     /* 与 MIN_US 对应的角度 */
-#define SERVO_ANGLE_MAX_DEG    180.0f   /* 与 MAX_US 对应的角度 */
 #define SERVO_TICK_MS          20U      /* 刷新节拍，与 PWM 周期一致 */
 #define SERVO_SLEW_US_PER_TICK 25U      /* 每拍脉宽最大变化量：限速，抑制过冲与啸叫 */
-#define SERVO_DEMO_STEP_MS     1000U    /* 自测时每个位置停留时间 */
+#define SERVO_DEMO_STEP_MS     1000U    /* 演示时每个姿态停留时间 */
+
+/* 角度基准：中位角与中位脉宽必须成对，线性映射的中点就落在这一组宏上 */
+#define SERVO_ANGLE_MIN_DEG    0.0f     /* 与 pulse_min 对应的角度 */
+#define SERVO_ANGLE_MAX_DEG    180.0f   /* 与 pulse_max 对应的角度 */
+#define SERVO_ANGLE_MID_DEG    90.0f    /* 与 SERVO_PULSE_MID_US 对应的角度 */
+
+/* T3 软限位与零位占位值。⚠ 机械臂装好后必须逐路标定改写，否则会撞机械死点 */
+#define SERVO_LIMIT_MIN_DEG    45.0f    /* 软限位下限：中位 ±45° 的保守占位 */
+#define SERVO_LIMIT_MAX_DEG    135.0f   /* 软限位上限 */
+#define SERVO_HOME_DEG         90.0f    /* 上电回零目标角 */
 
 /* 板载蓝灯（PC13，灌电流接法，低电平点亮）：T1 阶段只熄灭，不再参与逻辑 */
 #define LED_PORT            GPIOC
@@ -73,10 +87,31 @@ typedef struct
 /* 当前接了几路舵机。TIM3 四通道全部启用：PA6/PA7/PB0/PB1 */
 #define SERVO_COUNT         4U
 
+/* 演示姿态表：几组"四路互不相同"的目标角，用来证明四路是独立输出 */
+#define SERVO_POSE_NUM      3U
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
+
+/**
+  * @brief 舵机表的一行：只写四路之间不同的项，公共项由宏补齐
+  * @note  用指定初始化器（designated initializer，C99 起支持），字段与书写顺序无关，
+  *        以后往结构体里加字段也不会把已有数据错位。答辩问到"为什么这么写"可以答这个。
+  */
+#define SERVO_ENTRY(ch, dir_sign, trim_v, home_v, lim_min, lim_max)  \
+  { .htim          = &htim3,                                         \
+    .channel       = (ch),                                           \
+    .dir           = (dir_sign),                                     \
+    .trim_us       = (trim_v),                                       \
+    .home_deg      = (home_v),                                       \
+    .limit_min_deg = (lim_min),                                      \
+    .limit_max_deg = (lim_max),                                      \
+    .pulse_min     = SERVO_PULSE_MIN_US,                             \
+    .pulse_max     = SERVO_PULSE_MAX_US,                             \
+    .pulse_target  = SERVO_PULSE_MID_US,                             \
+    .pulse_now     = SERVO_PULSE_MID_US }
 
 /* USER CODE END PM */
 
@@ -84,25 +119,35 @@ typedef struct
 
 /* USER CODE BEGIN PV */
 /* 舵机表：四路全部挂在 TIM3，引脚 PA6/PA7/PB0/PB1 对应 CH1~CH4。
- * 顺序即后续机械臂的关节顺序：Q1 底座、Q2 肩、Q3 肘、Q4 夹爪 */
+ * 顺序即机械臂的关节顺序：Q1 底座、Q2 肩、Q3 肘、Q4 夹爪。
+ * 每一行的差异项（方向 / 零位微调 / 回零角 / 软限位）就是 T3 的标定结果，
+ * 标定完成后只改这张表，控制代码一行不动。 */
 static Servo_t g_servos[SERVO_COUNT] =
 {
-  { &htim3, TIM_CHANNEL_1, SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US,
-    SERVO_PULSE_MID_US, SERVO_PULSE_MID_US },
-  { &htim3, TIM_CHANNEL_2, SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US,
-    SERVO_PULSE_MID_US, SERVO_PULSE_MID_US },
-  { &htim3, TIM_CHANNEL_3, SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US,
-    SERVO_PULSE_MID_US, SERVO_PULSE_MID_US },
-  { &htim3, TIM_CHANNEL_4, SERVO_PULSE_MIN_US, SERVO_PULSE_MAX_US,
-    SERVO_PULSE_MID_US, SERVO_PULSE_MID_US },
+  /*            通道          方向  零位µs  回零角          限位下限            限位上限 */
+  SERVO_ENTRY(TIM_CHANNEL_1,  +1,     0,  SERVO_HOME_DEG, SERVO_LIMIT_MIN_DEG, SERVO_LIMIT_MAX_DEG),
+  SERVO_ENTRY(TIM_CHANNEL_2,  +1,     0,  SERVO_HOME_DEG, SERVO_LIMIT_MIN_DEG, SERVO_LIMIT_MAX_DEG),
+  SERVO_ENTRY(TIM_CHANNEL_3,  +1,     0,  SERVO_HOME_DEG, SERVO_LIMIT_MIN_DEG, SERVO_LIMIT_MAX_DEG),
+  SERVO_ENTRY(TIM_CHANNEL_4,  +1,     0,  SERVO_HOME_DEG, SERVO_LIMIT_MIN_DEG, SERVO_LIMIT_MAX_DEG),
 };
 
 static uint32_t g_servo_tick = 0U;   /* 上一次脉宽推进时刻 */
-static uint32_t g_demo_tick  = 0U;   /* 自测换位时刻 */
-static uint8_t  g_demo_step  = 0U;   /* 自测位置序号 */
+static uint32_t g_demo_tick  = 0U;   /* 演示换姿态时刻 */
+static uint8_t  g_demo_step  = 0U;   /* 当前姿态序号 */
+static uint8_t  g_homed      = 0U;   /* 1 = 上电回零已完成，可以开始演示 */
+static uint8_t  g_limit_hit  = 0U;   /* 1 = 本拍有目标角被软限位钳位过 */
 
-/* 自测序列：90° / 135° / 45°，按 0~180° 线性映射正好是 1500 / 2000 / 1000 µs */
-static const float g_demo_angle[3] = { 90.0f, 135.0f, 45.0f };
+/**
+  * 演示姿态表：每一行四个角度互不相同，用来证明四路是"各走各的"而不是同步动的。
+  * 最后一行回到中位，方便下一轮重新观察。
+  * 注意：这些角度会被每路的软限位再钳位一次，所以即使写超了也不会撞死点。
+  */
+static const float g_demo_pose[SERVO_POSE_NUM][SERVO_COUNT] =
+{
+  { 45.0f,  60.0f, 120.0f, 135.0f },
+  { 135.0f, 120.0f,  60.0f,  45.0f },
+  { 90.0f,  90.0f,  90.0f,  90.0f },
+};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -165,21 +210,35 @@ static void Servo_ApplyPulse(Servo_t *s, uint16_t pulse_us)
 }
 
 /**
-  * @brief 角度 → 脉宽 线性映射（含角度钳位）
-  * @param deg 目标角度，超出 [0°, 180°] 时被钳位
+  * @brief 关节角 → 脉宽 线性映射（含方向、零位微调与电气行程钳位）
+  * @param deg 关节角，超出 [0°, 180°] 时先被电气行程钳位
   * @retval 对应的脉宽 µs
+  * @note  公式：pulse = MID + dir × (deg − 90°) × K + trim
+  *        K = (pulse_max − pulse_min) / 180 = 11.11 µs/°（0~180° 对应 500~2500µs）
+  *        dir 用来把"关节角增大"和"脉宽增大"的方向对齐——舵机装反、或机械连杆反向时改 ±1 即可，
+  *        不必改代码；trim 吸收舵盘齿的机械错位。
   */
 static uint16_t Servo_AngleToPulse(const Servo_t *s, float deg)
 {
-  float ratio;
+  float us_per_deg;
+  float pulse;
 
   if (deg < SERVO_ANGLE_MIN_DEG) deg = SERVO_ANGLE_MIN_DEG;
   if (deg > SERVO_ANGLE_MAX_DEG) deg = SERVO_ANGLE_MAX_DEG;
 
-  ratio = (deg - SERVO_ANGLE_MIN_DEG) / (SERVO_ANGLE_MAX_DEG - SERVO_ANGLE_MIN_DEG);
+  us_per_deg = (float)(s->pulse_max - s->pulse_min)
+             / (SERVO_ANGLE_MAX_DEG - SERVO_ANGLE_MIN_DEG);
+
+  pulse = (float)SERVO_PULSE_MID_US
+        + (float)s->dir * (deg - SERVO_ANGLE_MID_DEG) * us_per_deg
+        + (float)s->trim_us;
+
+  /* 第二道闸：即使 dir/trim 把结果推到电气行程之外，也不会输出越界脉宽（T3 硬要求） */
+  if (pulse < (float)s->pulse_min) pulse = (float)s->pulse_min;
+  if (pulse > (float)s->pulse_max) pulse = (float)s->pulse_max;
 
   /* +0.5f 是四舍五入，避免浮点截断带来最多 1µs 的系统性偏差 */
-  return (uint16_t)((float)s->pulse_min + ratio * (float)(s->pulse_max - s->pulse_min) + 0.5f);
+  return (uint16_t)(pulse + 0.5f);
 }
 
 /**
@@ -196,11 +255,45 @@ static void Servo_SetPulse(Servo_t *s, uint16_t pulse_us)
 }
 
 /**
-  * @brief 设定目标角度（内部换算成脉宽）
+  * @brief 设定某一路的目标关节角：软限位钳位 → 换算脉宽 → 只记目标不动输出
+  * @param idx 关节序号 0~SERVO_COUNT-1（0=底座 1=肩 2=肘 3=夹爪）
+  * @param deg 目标关节角，°；超出该路软限位时按限位值钳位
+  * @retval 1 = 本次目标超限、已被钳位；0 = 在范围内
+  * @note  这是 T3 的核心接口：任何来源（演示表 / 上位机指令 / 插补器）都必须经过它，
+  *        才能保证"目标角超出限位时按限位值钳位、且不输出越界脉宽"。
   */
-static void Servo_SetAngle(Servo_t *s, float deg)
+static uint8_t Servo_SetJointAngle(uint8_t idx, float deg)
 {
+  Servo_t *s;
+  uint8_t  clamped = 0U;
+
+  if (idx >= SERVO_COUNT) return 0U;
+
+  s = &g_servos[idx];
+
+  if (deg < s->limit_min_deg) { deg = s->limit_min_deg; clamped = 1U; }
+  if (deg > s->limit_max_deg) { deg = s->limit_max_deg; clamped = 1U; }
+
   Servo_SetPulse(s, Servo_AngleToPulse(s, deg));
+
+  if (clamped != 0U) g_limit_hit = 1U;
+
+  return clamped;
+}
+
+/**
+  * @brief 四路是否都已到达目标脉宽
+  */
+static uint8_t Servo_AllSettled(void)
+{
+  uint8_t i;
+
+  for (i = 0U; i < SERVO_COUNT; i++)
+  {
+    if (g_servos[i].pulse_now != g_servos[i].pulse_target) return 0U;
+  }
+
+  return 1U;
 }
 
 /**
@@ -254,15 +347,17 @@ static void Servo_InitAll(void)
 }
 
 /**
-  * @brief 四路统一设定同一个目标角度（联调前确认通道顺序用）
+  * @brief 上电回零：四路各自走到自己的 home_deg
+  * @note  T3 要求"上电自动回零"。这里只设目标，真正的移动由 Servo_Task() 限速完成，
+  *        所以是缓慢走过去而不是猛甩；四路同时走，最长的那个先到位，其余并行。
   */
-static void Servo_SetAllAngle(float deg)
+static void Servo_HomeAll(void)
 {
   uint8_t i;
 
   for (i = 0U; i < SERVO_COUNT; i++)
   {
-    Servo_SetAngle(&g_servos[i], deg);
+    (void)Servo_SetJointAngle(i, g_servos[i].home_deg);
   }
 }
 
@@ -306,6 +401,11 @@ int main(void)
   g_demo_tick  = g_servo_tick;
   T0_PrintBanner();               /* T0：开机打印自检信息（工程名/时钟/复位原因） */
   __HAL_RCC_CLEAR_RESET_FLAGS();  /* 读完即清，保证下次复位原因不被旧标志污染 */
+
+  /* T3：上电自动回零。只设目标，实际移动由 Servo_Task() 限速完成，避免猛甩 */
+  Servo_HomeAll();
+  printf("[T3] 上电回零：四路正走向 %d deg（限速 %u us/拍）\r\n",
+         (int)SERVO_HOME_DEG, (unsigned)SERVO_SLEW_US_PER_TICK);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -326,15 +426,42 @@ int main(void)
       Servo_Task();
     }
 
-    /* ---------- 2. 自测：每 1s 换一个目标位置，1.5ms → 2.0ms → 1.0ms 循环 ---------- */
-    if ((now - g_demo_tick) >= SERVO_DEMO_STEP_MS)
+    /* ---------- 2. T3 回零判定：四路都到位后才允许进入演示 ---------- */
+    if (g_homed == 0U)
     {
+      if (Servo_AllSettled() != 0U)
+      {
+        g_homed     = 1U;
+        g_demo_tick = now;
+        printf("[T3] 回零完成，进入四路独立演示\r\n");
+      }
+    }
+    /* ---------- 3. 四路独立演示：每一拍给四个互不相同的目标角 ---------- */
+    else if ((now - g_demo_tick) >= SERVO_DEMO_STEP_MS)
+    {
+      uint8_t i;
+
       g_demo_tick = now;
-      g_demo_step = (uint8_t)((g_demo_step + 1U) % 3U);
-      Servo_SetAllAngle(g_demo_angle[g_demo_step]);
-      printf("[T1] 四路目标角度 %d deg -> 脉宽 %lu us\r\n",
-             (int)g_demo_angle[g_demo_step],
-             (unsigned long)Servo_AngleToPulse(&g_servos[0], g_demo_angle[g_demo_step]));
+      g_demo_step = (uint8_t)((g_demo_step + 1U) % SERVO_POSE_NUM);
+
+      for (i = 0U; i < SERVO_COUNT; i++)
+      {
+        (void)Servo_SetJointAngle(i, g_demo_pose[g_demo_step][i]);
+      }
+
+      /* 按协议习惯用 0.1° 为单位打印，450 即 45.0° */
+      printf("[T1] pose %u  Q1=%d Q2=%d Q3=%d Q4=%d (0.1deg)\r\n",
+             (unsigned)g_demo_step,
+             (int)(g_demo_pose[g_demo_step][0] * 10.0f),
+             (int)(g_demo_pose[g_demo_step][1] * 10.0f),
+             (int)(g_demo_pose[g_demo_step][2] * 10.0f),
+             (int)(g_demo_pose[g_demo_step][3] * 10.0f));
+
+      if (g_limit_hit != 0U)
+      {
+        printf("[T3] 警告：有目标角超软限位，已按限位值钳位\r\n");
+        g_limit_hit = 0U;
+      }
     }
 
   /* USER CODE END 3 */
