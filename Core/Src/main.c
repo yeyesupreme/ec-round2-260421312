@@ -74,10 +74,29 @@ typedef struct
 #define SERVO_ANGLE_MAX_DEG    180.0f   /* 与 pulse_max 对应的角度 */
 #define SERVO_ANGLE_MID_DEG    90.0f    /* 与 SERVO_PULSE_MID_US 对应的角度 */
 
-/* T3 软限位与零位占位值。⚠ 机械臂装好后必须逐路标定改写，否则会撞机械死点 */
-#define SERVO_LIMIT_MIN_DEG    45.0f    /* 软限位下限：中位 ±45° 的保守占位 */
-#define SERVO_LIMIT_MAX_DEG    135.0f   /* 软限位上限 */
-#define SERVO_HOME_DEG         90.0f    /* 上电回零目标角 */
+/* ---------- 装配后模式开关（T3 标定流程用） ---------- */
+/* 1 = 安全巡检模式：机械臂刚装上、零位/方向/限位尚未标定时使用。
+ *     上电只回中位，随后一次只让一路在 ±10° 内小幅点动，其余保持中位，
+ *     用来逐路确认接线顺序、转向与机械死点；关掉三姿态大跨度演示。
+ * 0 = 正式演示模式：恢复 e870135 的三姿态演示与 45°~135° 软限位。
+ * 逐路标定完成、把真实限位写回 g_servos[] 后，把本宏改成 0 重新编译烧录即可切回，
+ * 其余代码一行都不用动。任务书 1.4「调试时不要让机械臂带载撞限位」即由此落实。 */
+#define SERVO_CALIB_MODE       1U
+
+#define SERVO_HOME_DEG         90.0f    /* 上电回零目标角（关节角，°） */
+
+#if (SERVO_CALIB_MODE != 0U)
+  /* 巡检模式：限位收窄到中位 ±15°，即使误发指令也只有小幅动作 */
+  #define SERVO_LIMIT_MIN_DEG  75.0f
+  #define SERVO_LIMIT_MAX_DEG  105.0f
+  #define SERVO_CALIB_LOW_DEG  80.0f   /* 单路点动下端点（中位 -10°） */
+  #define SERVO_CALIB_HIGH_DEG 100.0f  /* 单路点动上端点（中位 +10°） */
+  #define SERVO_CALIB_STEP_MS  800U    /* 每步停留；4 路 x 2 步 = 6.4 s 一轮 */
+#else
+  /* 正式模式的 45°~135° 是裸舵机阶段占位值，装臂后必须逐路标定改写 */
+  #define SERVO_LIMIT_MIN_DEG  45.0f
+  #define SERVO_LIMIT_MAX_DEG  135.0f
+#endif
 
 /* 板载蓝灯（PC13，灌电流接法，低电平点亮）：T1 阶段只熄灭，不再参与逻辑 */
 #define LED_PORT            GPIOC
@@ -132,13 +151,22 @@ static Servo_t g_servos[SERVO_COUNT] =
 };
 
 static uint32_t g_servo_tick = 0U;   /* 上一次脉宽推进时刻 */
+static uint8_t  g_homed      = 0U;   /* 1 = 上电回零已完成，可以开始后续动作 */
+static uint8_t  g_limit_hit  = 0U;   /* 1 = 本拍有目标角被软限位钳位过 */
+static uint32_t g_led_tick   = 0U;   /* T0 蓝灯 1 Hz 翻转时刻 */
+
+#if (SERVO_CALIB_MODE != 0U)
+/* 安全巡检：每步只让一路在 ±10° 内点动，其余强制保持中位。
+ * g_calib_step 取 0~7：step/2 决定动哪一路，step%2 决定摆向低端还是高端。
+ * 任意时刻最多只有一节在动，既便于辨认肩/肘，也把同时启动的电流冲击降到最小。 */
+static uint8_t  g_calib_step = 0U;
+static uint32_t g_calib_tick = 0U;
+#else
 static uint32_t g_demo_tick  = 0U;   /* 演示换姿态时刻 */
 static uint8_t  g_demo_step  = 0U;   /* 当前姿态序号 */
-static uint8_t  g_homed      = 0U;   /* 1 = 上电回零已完成，可以开始演示 */
-static uint8_t  g_limit_hit  = 0U;   /* 1 = 本拍有目标角被软限位钳位过 */
 
 /**
-  * 演示姿态表：每一行四个角度互不相同，用来证明四路是"各走各的"而不是同步动的。
+  * 演示姿态表：每一行四个角度互不相同，用来证明四路是「各走各的」而不是同步动的。
   * 最后一行回到中位，方便下一轮重新观察。
   * 注意：这些角度会被每路的软限位再钳位一次，所以即使写超了也不会撞死点。
   */
@@ -148,6 +176,7 @@ static const float g_demo_pose[SERVO_POSE_NUM][SERVO_COUNT] =
   { 135.0f, 120.0f,  60.0f,  45.0f },
   { 90.0f,  90.0f,  90.0f,  90.0f },
 };
+#endif
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -195,6 +224,12 @@ static void T0_PrintBanner(void)
   printf("PCLK2    : %lu Hz (APB2)\r\n", (unsigned long)pclk2);
   printf("复位原因 : %s\r\n", Reset_Cause_Str());
   printf("编译时间 : %s %s\r\n", __DATE__, __TIME__);
+#if (SERVO_CALIB_MODE != 0U)
+  printf("运行模式 : 安全巡检 CALIB_MODE=1, 限位 %d~%d deg\r\n",
+         (int)SERVO_LIMIT_MIN_DEG, (int)SERVO_LIMIT_MAX_DEG);
+#else
+  printf("运行模式 : 正式演示 CALIB_MODE=0\r\n");
+#endif
   printf("================================\r\n");
 }
 
@@ -395,10 +430,13 @@ int main(void)
   MX_USART1_UART_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
-  LED_OFF();                                    /* 蓝灯常灭：T1 阶段不再闪烁 */
+  LED_OFF();                                    /* T0：从灭开始，主循环里 1 Hz 翻转 */
   Servo_InitAll();                              /* 四路 PWM 全部启动，先给中位 1.5ms */
   g_servo_tick = HAL_GetTick();
+  g_led_tick   = g_servo_tick;
+#if (SERVO_CALIB_MODE == 0U)
   g_demo_tick  = g_servo_tick;
+#endif
   T0_PrintBanner();               /* T0：开机打印自检信息（工程名/时钟/复位原因） */
   __HAL_RCC_CLEAR_RESET_FLAGS();  /* 读完即清，保证下次复位原因不被旧标志污染 */
 
@@ -419,24 +457,63 @@ int main(void)
 
     uint32_t now = HAL_GetTick();
 
-    /* ---------- 1. 每 20ms 推进一次脉宽（限速，抑制过冲） ---------- */
+    /* ---------- 0. T0 蓝灯 1 Hz 闪烁（半周期 500 ms，灌电流接法直接翻转） ---------- */
+    if ((now - g_led_tick) >= 500U)
+    {
+      g_led_tick = now;
+      HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+    }
+
+    /* ---------- 1. 每 20 ms 推进一次脉宽（限速，抑制过冲） ---------- */
     if ((now - g_servo_tick) >= SERVO_TICK_MS)
     {
       g_servo_tick = now;
       Servo_Task();
     }
 
-    /* ---------- 2. T3 回零判定：四路都到位后才允许进入演示 ---------- */
+    /* ---------- 2. T3 回零判定：四路都到位后才允许进入后续动作 ---------- */
     if (g_homed == 0U)
     {
       if (Servo_AllSettled() != 0U)
       {
-        g_homed     = 1U;
+        g_homed = 1U;
+#if (SERVO_CALIB_MODE != 0U)
+        g_calib_tick = now;
+        printf("[T3] 回零完成，进入安全巡检（单路 ±10 deg 点动）\r\n");
+#else
         g_demo_tick = now;
         printf("[T3] 回零完成，进入四路独立演示\r\n");
+#endif
       }
     }
-    /* ---------- 3. 四路独立演示：每一拍给四个互不相同的目标角 ---------- */
+#if (SERVO_CALIB_MODE != 0U)
+    /* ---------- 3a. 安全巡检：一次只动一路，其余保持中位 ---------- */
+    else if ((now - g_calib_tick) >= SERVO_CALIB_STEP_MS)
+    {
+      uint8_t i;
+      uint8_t idx = (uint8_t)(g_calib_step / 2U);
+      float   deg = ((g_calib_step % 2U) == 0U)
+                    ? SERVO_CALIB_LOW_DEG : SERVO_CALIB_HIGH_DEG;
+
+      g_calib_tick = now;
+      g_calib_step = (uint8_t)((g_calib_step + 1U) % (SERVO_COUNT * 2U));
+
+      for (i = 0U; i < SERVO_COUNT; i++)
+      {
+        (void)Servo_SetJointAngle(i, (i == idx) ? deg : SERVO_HOME_DEG);
+      }
+
+      printf("[CAL] Q%u -> %d deg (0.1deg), 其余三路保持中位\r\n",
+             (unsigned)(idx + 1U), (int)(deg * 10.0f));
+
+      if (g_limit_hit != 0U)
+      {
+        printf("[CAL] 警告：目标角被软限位钳位\r\n");
+        g_limit_hit = 0U;
+      }
+    }
+#else
+    /* ---------- 3b. 四路独立演示：每一拍给四个互不相同的目标角 ---------- */
     else if ((now - g_demo_tick) >= SERVO_DEMO_STEP_MS)
     {
       uint8_t i;
@@ -463,6 +540,7 @@ int main(void)
         g_limit_hit = 0U;
       }
     }
+#endif
 
   /* USER CODE END 3 */
   }
