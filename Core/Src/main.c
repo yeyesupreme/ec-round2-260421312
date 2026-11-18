@@ -158,7 +158,8 @@ static uint32_t g_led_tick   = 0U;   /* T0 蓝灯 1 Hz 翻转时刻 */
 #if (SERVO_CALIB_MODE != 0U)
 /* 安全巡检：每步只让一路在 ±10° 内点动，其余强制保持中位。
  * g_calib_step 取 0~7：step/2 决定动哪一路，step%2 决定摆向低端还是高端。
- * 任意时刻最多只有一节在动，既便于辨认肩/肘，也把同时启动的电流冲击降到最小。 */
+ * 每拍只给一路非中位目标；换到下一路时上一路同时回中，两者幅度均 ≤10°，
+ * 因此不会出现四路同时大动作或电流峰值，也便于辨认肩/肘。 */
 static uint8_t  g_calib_step = 0U;
 static uint32_t g_calib_tick = 0U;
 #else
@@ -487,7 +488,7 @@ int main(void)
       }
     }
 #if (SERVO_CALIB_MODE != 0U)
-    /* ---------- 3a. 安全巡检：一次只动一路，其余保持中位 ---------- */
+    /* ---------- 3a. 安全巡检：每拍只给一路非中位目标 ---------- */
     else if ((now - g_calib_tick) >= SERVO_CALIB_STEP_MS)
     {
       uint8_t i;
