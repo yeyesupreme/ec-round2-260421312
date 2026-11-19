@@ -96,13 +96,18 @@ typedef struct
  * 对齿完成后改回 0U，恢复正常单关节标定。 */
 #define SERVO_HOLD_CENTER_MODE 1U
 
+/* 中位停止点扫描：1 = Q4 在 5 档脉宽间循环（每档 3 s），用于找出该舵机
+ * 真正能静止的脉宽（廉价舵机中位常不在精确 1500µs，会缓慢爬行）。
+ * 找到后把偏差写进该路 trim_us，再把本宏改回 0U。 */
+#define SERVO_CENTER_SCAN      1U
+
 #define SERVO_HOME_DEG         90.0f     /* 上电回零目标角（关节角，°）= 1500µs 标准中位 */
 
 #if (SERVO_CALIB_MODE != 0U)
   /* 标定 / 装配对齿模式：限位收紧到中位 ±5°，即使误触发也只有极小动作，
    * 对齿期间四路静态锁中位，绝不会冲撞齿轮。 */
-  #define SERVO_LIMIT_MIN_DEG  85.0f
-  #define SERVO_LIMIT_MAX_DEG  95.0f
+  #define SERVO_LIMIT_MIN_DEG  80.0f
+  #define SERVO_LIMIT_MAX_DEG  100.0f
   /* 夹爪为齿轮组传动，角度被放大数倍，故点动幅度收到中位 ±1°，
    * 对应脉宽仅 ±11µs，先确认这个极小幅度是否仍在齿轮行程内。 */
   #define SERVO_CALIB_LOW_DEG  89.0f   /* 单路点动下端点（中位 -1°） */
@@ -197,6 +202,15 @@ static uint8_t  g_key_state   = 1U;   /* PA0 上次电平，内部上拉默认�
 static uint32_t g_key_tick    = 0U;   /* 按键消抖计时 */
 #endif
 static uint32_t g_calib_tick  = 0U;   /* 应用节拍 */
+#if ((SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_CENTER_SCAN != 0U))
+/* 停止点扫描：手动切档。上电停在第 1 档不动，碰一下 A0 进下一档，5 档循环。
+ * 节奏完全由用户控制，便于逐档看清是否静止。 */
+static const float    g_scan_deg[5] = {82.0f, 86.0f, 90.0f, 94.0f, 98.0f};
+static const uint16_t g_scan_us[5]  = {1411U, 1456U, 1500U, 1544U, 1589U};
+static uint8_t  g_scan_idx    = 0U;   /* 当前档位 0..4 */
+static uint8_t  g_key_state_s = 1U;   /* PA0 上次电平 */
+static uint32_t g_key_tick_s  = 0U;   /* 按键消抖计时 */
+#endif
 #else
 static uint32_t g_demo_tick  = 0U;   /* 演示换姿态时刻 */
 static uint8_t  g_demo_step  = 0U;   /* 当前姿态序号 */
@@ -246,6 +260,9 @@ static void T4_SelectAddr(void);
 #if ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE == 0U))
 static void Calib_KeyTask(uint32_t now);
 #endif
+#if ((SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_CENTER_SCAN != 0U))
+static void Scan_KeyTask(uint32_t now);
+#endif
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -282,6 +299,34 @@ static void Calib_KeyTask(uint32_t now)
           g_calib_deg = 0.0f;
           printf("[KEY] 已到下限 0 deg，不再松开\r\n");
         }
+      }
+    }
+  }
+}
+#endif
+
+#if ((SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_CENTER_SCAN != 0U))
+/**
+  * @brief 停止点扫描：碰一下 PA0→GND（下降沿），切到下一档
+  * @note  5 档脉宽循环，绝不自动切换，节奏完全由手控制。
+  *        PA0 内部上拉，平时为高；碰 GND 变低。20 ms 消抖。
+  */
+static void Scan_KeyTask(uint32_t now)
+{
+  uint8_t lv = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET) ? 1U : 0U;
+
+  if (lv != g_key_state_s)
+  {
+    if ((now - g_key_tick_s) >= 20U)
+    {
+      g_key_state_s = lv;
+      g_key_tick_s  = now;
+
+      if (lv == 0U)   /* 下降沿：碰了一下 A0 与 GND */
+      {
+        g_scan_idx = (uint8_t)((g_scan_idx + 1U) % 5U);
+        printf("[SCAN] 档 %u/5  Q4 target=%u us，其余三路中位\r\n",
+               (unsigned)(g_scan_idx + 1U), (unsigned)g_scan_us[g_scan_idx]);
       }
     }
   }
@@ -871,7 +916,9 @@ int main(void)
 
     uint32_t now = HAL_GetTick();
 
-#if ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE == 0U))
+#if ((SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_CENTER_SCAN != 0U))
+    Scan_KeyTask(now);   /* 碰 A0-GND 手动切下一档（对齿/标定模式下禁用） */
+#elif ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE == 0U))
     Calib_KeyTask(now);   /* 碰 A0-GND 切换当前标定关节（对齿模式下禁用） */
 #endif
 
@@ -914,6 +961,24 @@ int main(void)
     }
 #if (SERVO_CALIB_MODE != 0U)
 #if (SERVO_HOLD_CENTER_MODE != 0U)
+#if (SERVO_CENTER_SCAN != 0U)
+    /* ---------- 3a-scan. 中位停止点扫描：手动切档，绝不自动跳 ----------
+     * 只有 Q4 在当前档位的脉宽上保持，其余三路中位不动。
+     * 碰一下 A0→GND 才换下一档，用户可无限观察任意一档。 */
+    else if ((now - g_calib_tick) >= SERVO_TICK_MS)
+    {
+      uint8_t i;
+
+      g_calib_tick = now;
+
+      for (i = 0U; i < SERVO_COUNT; i++)
+      {
+        (void)Servo_SetJointAngle(i, (i == 3U) ? g_scan_deg[g_scan_idx] : SERVO_HOME_DEG);
+      }
+
+      g_cur_joint = 3U;   /* Q4 = 索引 3 */
+    }
+#else
     /* ---------- 3a-hold. 装配对齿模式：四路静态锁死在中立位 1500µs ----------
      * 舵机通电保持标准中位、绝对静止，便于拆下摇臂/齿轮重新调整啮合关系。
      * 不响应 A0 按键、不做任何步进，输出恒定不跳变，齿轮不会被打。 */
@@ -930,6 +995,7 @@ int main(void)
 
       g_cur_joint = 0xFFU;    /* 无选中关节，T4 对比对象置空 */
     }
+#endif
 #else
     /* ---------- 3a. 单关节标定：手动步进，只有碰 A0 才动 ----------
      * 90°(1500µs) = 夹爪闭合位，角度减小 = 张开。每碰一次 A0 松开 5°，
