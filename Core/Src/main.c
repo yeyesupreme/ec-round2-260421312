@@ -91,15 +91,23 @@ typedef struct
  * 其余代码一行都不用动。任务书 1.4「调试时不要让机械臂带载撞限位」即由此落实。 */
 #define SERVO_CALIB_MODE       1U
 
-#define SERVO_HOME_DEG         90.0f    /* 上电回零目标角（关节角，°） */
+/* 装配对齿模式：四路全部静态锁死在中立位（1500µs），不响应按键、不步进。
+ * 用于重新调整齿轮啮合关系时让舵机保持绝对静止的中位。
+ * 对齿完成后改回 0U，恢复正常单关节标定。 */
+#define SERVO_HOLD_CENTER_MODE 1U
+
+#define SERVO_HOME_DEG         90.0f     /* 上电回零目标角（关节角，°）= 1500µs 标准中位 */
 
 #if (SERVO_CALIB_MODE != 0U)
-  /* 标定模式：限位收窄到中位 ±10°，点动幅度更小（±5°），绝不冲机械死点 */
-  #define SERVO_LIMIT_MIN_DEG  80.0f
-  #define SERVO_LIMIT_MAX_DEG  100.0f
-  #define SERVO_CALIB_LOW_DEG  85.0f   /* 单路点动下端点（中位 -5°） */
-  #define SERVO_CALIB_HIGH_DEG 95.0f   /* 单路点动上端点（中位 +5°） */
-  #define SERVO_CALIB_STEP_MS  1500U   /* 每步停留放慢到 1.5s，便于目视确认方向 */
+  /* 标定 / 装配对齿模式：限位收紧到中位 ±5°，即使误触发也只有极小动作，
+   * 对齿期间四路静态锁中位，绝不会冲撞齿轮。 */
+  #define SERVO_LIMIT_MIN_DEG  85.0f
+  #define SERVO_LIMIT_MAX_DEG  95.0f
+  /* 夹爪为齿轮组传动，角度被放大数倍，故点动幅度收到中位 ±1°，
+   * 对应脉宽仅 ±11µs，先确认这个极小幅度是否仍在齿轮行程内。 */
+  #define SERVO_CALIB_LOW_DEG  89.0f   /* 单路点动下端点（中位 -1°） */
+  #define SERVO_CALIB_HIGH_DEG 91.0f   /* 单路点动上端点（中位 +1°） */
+  #define SERVO_CALIB_STEP_MS  2000U   /* 每步停留放慢到 2s，便于看清方向 */
 #else
   /* 正式模式限位：装臂后尚未逐路标定真实机械行程，先收窄到 70°~110° 保守值，
    * 确认无干涉后再放开。演示姿态 45/60/120/135 会被钳位到本区间，四路仍互不相同。 */
@@ -178,15 +186,17 @@ static uint8_t  g_limit_hit  = 0U;   /* 1 = 本拍有目标角被软限位钳位
 static uint32_t g_led_tick   = 0U;   /* T0 蓝灯 1 Hz 翻转时刻 */
 
 #if (SERVO_CALIB_MODE != 0U)
+#if (SERVO_HOLD_CENTER_MODE == 0U)
 /* 单关节标定：一次只让一个关节在 ±5° 内来回摆，其余三路锁死中位。
  * 碰一下 A0→GND（PA0 下降沿）切到下一个关节：夹爪→肘→肩→底座。 */
 static const uint8_t  g_calib_seq[4]   = {3U, 2U, 1U, 0U}; /* Q4夹爪→Q3肘→Q2肩→Q1底座 */
 static const char    *g_calib_name[4]  = {"夹爪", "肘", "肩", "底座"};
 static uint8_t  g_calib_sel   = 0U;   /* g_calib_seq 下标：0=夹爪（默认先调） */
-static uint8_t  g_calib_dir   = 0U;   /* 0=摆低端(-5°)，1=摆高端(+5°) */
-static uint32_t g_calib_tick  = 0U;   /* 摆动换向时刻 */
+static float    g_calib_deg   = SERVO_HOME_DEG;  /* 手动步进当前角度，碰 A0 减 5° */
 static uint8_t  g_key_state   = 1U;   /* PA0 上次电平，内部上拉默认高 */
 static uint32_t g_key_tick    = 0U;   /* 按键消抖计时 */
+#endif
+static uint32_t g_calib_tick  = 0U;   /* 应用节拍 */
 #else
 static uint32_t g_demo_tick  = 0U;   /* 演示换姿态时刻 */
 static uint8_t  g_demo_step  = 0U;   /* 当前姿态序号 */
@@ -233,7 +243,7 @@ void SystemClock_Config(void);
 static void T4_BusReset(void);
 static void T4_ScanBus(void);
 static void T4_SelectAddr(void);
-#if (SERVO_CALIB_MODE != 0U)
+#if ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE == 0U))
 static void Calib_KeyTask(uint32_t now);
 #endif
 /* USER CODE END PFP */
@@ -241,11 +251,12 @@ static void Calib_KeyTask(uint32_t now);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
-#if (SERVO_CALIB_MODE != 0U)
+#if ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE == 0U))
 /**
-  * @brief 单关节标定：检测 PA0（A0）碰 GND 的下降沿，切换当前标定关节
-  * @note  PA0 内部上拉，平时为高；碰 GND 变低。20 ms 消抖避免抖动连跳。
-  *        顺序由 g_calib_seq 决定：夹爪→肘→肩→底座→回到夹爪。
+  * @brief 单关节标定：碰一下 PA0→GND，当前关节松开 5°（手动步进）
+  * @note  PA0 内部上拉，平时为高；碰 GND 变低。20 ms 消抖。
+  *        90° = 夹爪闭合位，角度减小 = 张开。每碰一次 g_calib_deg 减 5°，
+  *        下限 0°（约等于电气全行程），用户想松多少碰多少，随时可停。
   */
 static void Calib_KeyTask(uint32_t now)
 {
@@ -259,12 +270,18 @@ static void Calib_KeyTask(uint32_t now)
       g_key_tick  = now;
       if (lv == 0U)   /* 下降沿：碰了一下 A0 与 GND */
       {
-        g_calib_sel  = (uint8_t)((g_calib_sel + 1U) % SERVO_COUNT);
-        g_calib_dir  = 0U;
-        g_calib_tick = now;
-        printf("[KEY] 切换到下一关节：Q%u %s\r\n",
-               (unsigned)(g_calib_seq[g_calib_sel] + 1U),
-               g_calib_name[g_calib_sel]);
+        if (g_calib_deg > 5.0f)
+        {
+          g_calib_deg -= 5.0f;
+          printf("[KEY] Q%u %s 松开一步 -> %d deg (0.1deg)\r\n",
+                 (unsigned)(g_calib_seq[g_calib_sel] + 1U),
+                 g_calib_name[g_calib_sel], (int)(g_calib_deg * 10.0f));
+        }
+        else
+        {
+          g_calib_deg = 0.0f;
+          printf("[KEY] 已到下限 0 deg，不再松开\r\n");
+        }
       }
     }
   }
@@ -552,6 +569,12 @@ static void T4_Init(void)
   */
 static void T4_Task(uint32_t now)
 {
+  /* 标定模式（SERVO_CALIB_MODE=1）下不跑 T4：MPU6050 故障时每秒扫 112 个 I²C
+   * 地址、每个最多等 5ms，会拖慢主循环导致舵机推进明显卡顿。标定与 MPU 无关。 */
+#if (SERVO_CALIB_MODE != 0U)
+  (void)now;
+  return;
+#endif
   if ((now - g_mpu_tick) < MPU_READ_PERIOD_MS) return;
   g_mpu_tick = now;
 
@@ -848,8 +871,8 @@ int main(void)
 
     uint32_t now = HAL_GetTick();
 
-#if (SERVO_CALIB_MODE != 0U)
-    Calib_KeyTask(now);   /* 碰 A0-GND 切换当前标定关节 */
+#if ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE == 0U))
+    Calib_KeyTask(now);   /* 碰 A0-GND 切换当前标定关节（对齿模式下禁用） */
 #endif
 
     /* ---------- 0. T0 蓝灯 1 Hz 闪烁（半周期 500 ms，灌电流接法直接翻转） ---------- */
@@ -890,28 +913,41 @@ int main(void)
       }
     }
 #if (SERVO_CALIB_MODE != 0U)
-    /* ---------- 3a. 单关节标定：只让选中一路 ±5° 来回摆，其余锁中位 ---------- */
-    else if ((((g_mpu_fault == 0U) || (T2_SENSOR_FREE_DEMO != 0U))) &&
-             ((now - g_calib_tick) >= SERVO_CALIB_STEP_MS))
+#if (SERVO_HOLD_CENTER_MODE != 0U)
+    /* ---------- 3a-hold. 装配对齿模式：四路静态锁死在中立位 1500µs ----------
+     * 舵机通电保持标准中位、绝对静止，便于拆下摇臂/齿轮重新调整啮合关系。
+     * 不响应 A0 按键、不做任何步进，输出恒定不跳变，齿轮不会被打。 */
+    else if ((now - g_calib_tick) >= SERVO_TICK_MS)
     {
       uint8_t i;
-      uint8_t idx = g_calib_seq[g_calib_sel];
-      float   deg = (g_calib_dir == 0U)
-                    ? SERVO_CALIB_LOW_DEG : SERVO_CALIB_HIGH_DEG;
 
       g_calib_tick = now;
-      g_calib_dir  = (uint8_t)(1U - g_calib_dir);   /* 每 1.5 s 反向 */
 
       for (i = 0U; i < SERVO_COUNT; i++)
       {
-        (void)Servo_SetJointAngle(i, (i == idx) ? deg : SERVO_HOME_DEG);
+        (void)Servo_SetJointAngle(i, SERVO_HOME_DEG);
+      }
+
+      g_cur_joint = 0xFFU;    /* 无选中关节，T4 对比对象置空 */
+    }
+#else
+    /* ---------- 3a. 单关节标定：手动步进，只有碰 A0 才动 ----------
+     * 90°(1500µs) = 夹爪闭合位，角度减小 = 张开。每碰一次 A0 松开 5°，
+     * 用户自己控制松到哪个位置合适，不自动扫描、不会打齿。 */
+    else if ((((g_mpu_fault == 0U) || (T2_SENSOR_FREE_DEMO != 0U))) &&
+             ((now - g_calib_tick) >= SERVO_TICK_MS))
+    {
+      uint8_t i;
+      uint8_t idx = g_calib_seq[g_calib_sel];
+
+      g_calib_tick = now;
+
+      for (i = 0U; i < SERVO_COUNT; i++)
+      {
+        (void)Servo_SetJointAngle(i, (i == idx) ? g_calib_deg : SERVO_HOME_DEG);
       }
 
       g_cur_joint = idx;      /* T4：本拍点动的关节 */
-
-      printf("[CAL] 当前 Q%u %s -> %d deg (%s5 deg)，其余三路中位 | 碰 A0-GND 换下一个\r\n",
-             (unsigned)(idx + 1U), g_calib_name[g_calib_sel], (int)(deg * 10.0f),
-             (deg < SERVO_HOME_DEG) ? "-" : "+");
 
       if (g_limit_hit != 0U)
       {
@@ -919,6 +955,7 @@ int main(void)
         g_limit_hit = 0U;
       }
     }
+#endif
 #else
     /* ---------- 3b. 四路独立演示：每一拍给四个互不相同的目标角 ---------- */
     else if ((((g_mpu_fault == 0U) || (T2_SENSOR_FREE_DEMO != 0U))) &&
