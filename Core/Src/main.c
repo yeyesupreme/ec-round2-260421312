@@ -89,17 +89,17 @@ typedef struct
  * 0 = 正式演示模式：恢复 e870135 的三姿态演示与 45°~135° 软限位。
  * 逐路标定完成、把真实限位写回 g_servos[] 后，把本宏改成 0 重新编译烧录即可切回，
  * 其余代码一行都不用动。任务书 1.4「调试时不要让机械臂带载撞限位」即由此落实。 */
-#define SERVO_CALIB_MODE       0U
+#define SERVO_CALIB_MODE       1U
 
 #define SERVO_HOME_DEG         90.0f    /* 上电回零目标角（关节角，°） */
 
 #if (SERVO_CALIB_MODE != 0U)
-  /* 巡检模式：限位收窄到中位 ±15°，即使误发指令也只有小幅动作 */
-  #define SERVO_LIMIT_MIN_DEG  75.0f
-  #define SERVO_LIMIT_MAX_DEG  105.0f
-  #define SERVO_CALIB_LOW_DEG  80.0f   /* 单路点动下端点（中位 -10°） */
-  #define SERVO_CALIB_HIGH_DEG 100.0f  /* 单路点动上端点（中位 +10°） */
-  #define SERVO_CALIB_STEP_MS  800U    /* 每步停留；4 路 x 2 步 = 6.4 s 一轮 */
+  /* 标定模式：限位收窄到中位 ±10°，点动幅度更小（±5°），绝不冲机械死点 */
+  #define SERVO_LIMIT_MIN_DEG  80.0f
+  #define SERVO_LIMIT_MAX_DEG  100.0f
+  #define SERVO_CALIB_LOW_DEG  85.0f   /* 单路点动下端点（中位 -5°） */
+  #define SERVO_CALIB_HIGH_DEG 95.0f   /* 单路点动上端点（中位 +5°） */
+  #define SERVO_CALIB_STEP_MS  1500U   /* 每步停留放慢到 1.5s，便于目视确认方向 */
 #else
   /* 正式模式限位：装臂后尚未逐路标定真实机械行程，先收窄到 70°~110° 保守值，
    * 确认无干涉后再放开。演示姿态 45/60/120/135 会被钳位到本区间，四路仍互不相同。 */
@@ -869,8 +869,14 @@ int main(void)
 
       g_cur_joint = idx;      /* T4：本拍点动的关节，用于选择俯仰对比对象 */
 
-      printf("[CAL] Q%u -> %d deg (0.1deg), 其余三路保持中位\r\n",
-             (unsigned)(idx + 1U), (int)(deg * 10.0f));
+      /* 标定打印：明确标出关节名与方向，便于目视对照接线与转向 */
+      {
+        static const char *joint_name[SERVO_COUNT] =
+          {"底座", "肩", "肘", "夹爪"};
+        printf("[CAL] Q%u %s -> %d deg (%s5 deg), 其余三路中位\r\n",
+               (unsigned)(idx + 1U), joint_name[idx], (int)(deg * 10.0f),
+               (deg < SERVO_HOME_DEG) ? "-" : "+");
+      }
 
       if (g_limit_hit != 0U)
       {
