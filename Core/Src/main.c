@@ -26,6 +26,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>   /* T0 自检信息打印用；底层经 syscalls.c 的 _write 转到 __io_putchar */
+#include "mpu6050.h" /* T4：I2C 姿态传感器驱动 */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -110,6 +111,17 @@ typedef struct
 /* 演示姿态表：几组"四路互不相同"的目标角，用来证明四路是独立输出 */
 #define SERVO_POSE_NUM      3U
 
+/* ---------- T4 I2C 姿态检测参数（全部集中在此，便于答辩指认） ---------- */
+#define MPU_I2C_TIMEOUT_MS     10U      /* 单次读写超时：远小于 1 s 故障窗口 */
+#define MPU_READ_PERIOD_MS     20U      /* 50 Hz 采样，与舵机刷新节拍同频 */
+#define MPU_CALIB_SAMPLES      250U     /* 250 x 20 ms = 5 s 静止零偏（注意事项 5-5） */
+#define MPU_TILT_SIGN          (+1.0f)  /* 模块装反导致倾角反向时改为 -1.0f，算法不动 */
+#define MPU_RECOVER_HITS       5U       /* 连续 5 次读成功且重新配置成功才解除故障 */
+#define MPU_PRINT_PERIOD_MS    500U     /* 2 Hz 打印，避免 printf 长期占用控制节拍 */
+#define MPU_RESCAN_PERIOD_MS   1000U    /* 故障态每隔 1 s 清总线并重扫，支持热插恢复 */
+#define MPU_STATUS_I2C_FAIL    0x10U    /* 协议 status bit4：I2C 传感器失效 */
+#define MPU_STATUS_FAULT       0x04U    /* 协议 status bit2：故障态 */
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -179,12 +191,35 @@ static const float g_demo_pose[SERVO_POSE_NUM][SERVO_COUNT] =
   { 90.0f,  90.0f,  90.0f,  90.0f },
 };
 #endif
+
+/* ---------- T4 运行状态 ---------- */
+static MPU6050_Raw_t   g_mpu_raw;
+static MPU6050_Calib_t g_mpu_calib;
+static uint32_t g_mpu_tick       = 0U;
+static uint32_t g_mpu_print_tick = 0U;
+static uint8_t  g_mpu_fault      = 0U;    /* 1 = I2C 故障安全态 */
+static uint8_t  g_mpu_recover    = 0U;    /* 恢复观察期的连续成功次数 */
+static uint8_t  g_mpu_status     = 0U;    /* 对应协议 0x10 帧 status 字节 */
+static float    g_mpu_tilt_deg   = 0.0f;  /* 相对零偏姿态的有符号倾角 */
+static uint8_t  g_i2c_scan_hits[128];      /* 地址扫描位图：1=该地址有 ACK，供 SWD 诊断 */
+static uint8_t  g_i2c_scan_count = 0U;     /* 扫描命中的器件个数；0=物理链路没通 */
+static uint8_t  g_mpu_addr7      = 0x68U;  /* 实际采用的 7 位地址 0x68 / 0x69 */
+static uint32_t g_mpu_rescan_tick = 0U;    /* 故障态重扫节拍 */
+static float    g_last_target_deg[SERVO_COUNT] =
+  { SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG };
+#if (SERVO_CALIB_MODE != 0U)
+static uint8_t  g_cur_joint = 0U;         /* 当前点动的关节索引 0~3 */
+#else
+static uint8_t  g_cur_joint = 0xFFU;      /* 演示模式四路同动，不指定单一关节 */
+#endif
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
-
+static void T4_BusReset(void);
+static void T4_ScanBus(void);
+static void T4_SelectAddr(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -311,6 +346,7 @@ static uint8_t Servo_SetJointAngle(uint8_t idx, float deg)
   if (deg < s->limit_min_deg) { deg = s->limit_min_deg; clamped = 1U; }
   if (deg > s->limit_max_deg) { deg = s->limit_max_deg; clamped = 1U; }
 
+  g_last_target_deg[idx] = deg;   /* T4/T5a：记录钳位后的实际目标角 */
   Servo_SetPulse(s, Servo_AngleToPulse(s, deg));
 
   if (clamped != 0U) g_limit_hit = 1U;
@@ -398,6 +434,251 @@ static void Servo_HomeAll(void)
   }
 }
 
+
+/**
+  * @brief 冻结四路输出：目标脉宽改成当前脉宽，PWM 仍保持位置但不再产生新运动
+  * @note  任务书 T4「停止输出」按「停止下发运动指令」实现。直接关 PWM 会让带载
+  *        机械臂失去保持力而塌落，反而不符合 1.4 的调试安全要求。
+  */
+static void Servo_FreezeAll(void)
+{
+  uint8_t i;
+
+  for (i = 0U; i < SERVO_COUNT; i++)
+  {
+    g_servos[i].pulse_target = g_servos[i].pulse_now;
+  }
+}
+
+/**
+  * @brief 进入 I2C 故障安全态：立即停输出并置位 bit4 / bit2
+  * @note  读周期 20 ms、单次超时 10 ms，因此最坏 30 ms 内停输出，
+  *        远优于附件二「拔 SDA 后 1 秒内停止并上报故障」。
+  */
+static void T4_EnterFault(const char *reason)
+{
+  if (g_mpu_fault == 0U)
+  {
+    printf("[T4] FAULT: %s -> 停止输出, status=0x14 (bit4 I2C失效 + bit2 故障)\r\n", reason);
+  }
+  g_mpu_fault   = 1U;
+  g_mpu_recover = 0U;
+  g_mpu_status |= (uint8_t)(MPU_STATUS_I2C_FAIL | MPU_STATUS_FAULT);
+  Servo_FreezeAll();
+}
+
+/** 传感器重新接入并稳定后解除故障（附件二判据：重新接入可恢复） */
+static void T4_Recover(void)
+{
+  g_mpu_fault   = 0U;
+  g_mpu_recover = 0U;
+  g_mpu_status &= (uint8_t)~(MPU_STATUS_I2C_FAIL | MPU_STATUS_FAULT);
+  printf("[T4] RECOVER: 传感器恢复, 解除故障 status=0x%02X\r\n",
+         (unsigned)g_mpu_status);
+}
+
+/** 上电探测 + 准备静止零偏校准 */
+static void T4_Init(void)
+{
+  MPU6050_CalibReset(&g_mpu_calib);
+
+  T4_ScanBus();      /* 先扫总线：结果留 RAM，SWD 可直接读，不依赖串口 */
+  T4_SelectAddr();   /* AD0 被拉高时器件地址变成 0x69，自动适配 */
+
+  if (MPU6050_Probe(&hi2c1, MPU_I2C_TIMEOUT_MS) == HAL_OK)
+  {
+    printf("[T4] WHO_AM_I=0x68 OK, I2C1 400kHz (PB6=SCL / PB7=SDA)\r\n");
+    printf("[T4] 静止零偏校准 %u 拍 (约 %u s), 请勿移动机械臂\r\n",
+           (unsigned)MPU_CALIB_SAMPLES,
+           (unsigned)((MPU_CALIB_SAMPLES * MPU_READ_PERIOD_MS) / 1000U));
+  }
+  else
+  {
+    printf("[T4] WHO_AM_I 读失败: scan_hits=%u addr7=0x%02X; 查 VCC/GND/SCL=PB6/SDA=PB7 与模块排针\r\n",
+           (unsigned)g_i2c_scan_count, (unsigned)g_mpu_addr7);
+    T4_EnterFault("WHO_AM_I NAK/timeout");
+  }
+}
+
+/**
+  * @brief 每 20 ms 读一次六轴；任何一次 NAK / 超时 / 断线都立刻进入安全态
+  * @note  校准期间只累加样本，不解算也不打印；故障态下仍持续重试以便自动恢复。
+  */
+static void T4_Task(uint32_t now)
+{
+  if ((now - g_mpu_tick) < MPU_READ_PERIOD_MS) return;
+  g_mpu_tick = now;
+
+  if (MPU6050_ReadRaw(&hi2c1, MPU_I2C_TIMEOUT_MS, &g_mpu_raw) != HAL_OK)
+  {
+    T4_EnterFault("I2C NAK/timeout/断线");
+
+    /* 故障态每 1 s 清一次可能锁死的总线并重扫：把线接上后不用重新烧录即可恢复 */
+    if ((now - g_mpu_rescan_tick) >= MPU_RESCAN_PERIOD_MS)
+    {
+      g_mpu_rescan_tick = now;
+      T4_ScanBus();
+      T4_SelectAddr();
+    }
+    return;
+  }
+
+  if (g_mpu_fault != 0U)
+  {
+    /* 恢复流程：第一次成功时重新配置寄存器（模块可能掉过电），再连续观察若干拍 */
+    if (g_mpu_recover == 0U)
+    {
+      if (MPU6050_Probe(&hi2c1, MPU_I2C_TIMEOUT_MS) != HAL_OK) return;
+    }
+    g_mpu_recover++;
+    if (g_mpu_recover >= MPU_RECOVER_HITS) T4_Recover();
+    return;
+  }
+
+  if (g_mpu_calib.ready == 0U)
+  {
+    if (MPU6050_CalibFeed(&g_mpu_calib, &g_mpu_raw, MPU_CALIB_SAMPLES) != 0U)
+    {
+      /* 不用 %f：newlib-nano 默认未开启浮点格式化，统一放大成整数打印 */
+      printf("[T4] 零偏完成: bias_g=(%d,%d,%d) ref100=(%d,%d,%d)\r\n",
+             (int)g_mpu_calib.bias[3], (int)g_mpu_calib.bias[4],
+             (int)g_mpu_calib.bias[5],
+             (int)(g_mpu_calib.ref[0] * 100.0f),
+             (int)(g_mpu_calib.ref[1] * 100.0f),
+             (int)(g_mpu_calib.ref[2] * 100.0f));
+      printf("[T4] 开始输出: 目标角 vs 实测倾角 (单位 0.1deg, 对齐协议 0x10 帧)\r\n");
+    }
+    return;
+  }
+
+  g_mpu_tilt_deg = MPU6050_TiltDeg(&g_mpu_calib, &g_mpu_raw, MPU_TILT_SIGN);
+}
+
+/**
+  * @brief 2 Hz 打印：至少一个俯仰关节同时显示「目标角」与「实测倾角」
+  * @note  Q2 肩 / Q3 肘是俯仰关节，贴在小臂上的模块会跟着它们转；
+  *        Q1 底座是竖直轴、Q4 夹爪是开合，都不改变重力方向，标记为不适用。
+  *        零偏在中位 90 deg 姿态下采集，故 实测角 = 90 deg + 相对倾角，
+  *        与舵机目标角同量纲，可直接相减得到误差（附件二判据 <=3 deg）。
+  */
+static void T4_Print(uint32_t now)
+{
+  int     tgt10, meas10, err10;
+  int16_t gyro[3];
+
+  if ((now - g_mpu_print_tick) < MPU_PRINT_PERIOD_MS) return;
+  g_mpu_print_tick = now;
+
+  if (g_mpu_calib.ready == 0U) return;
+
+  MPU6050_GyroBiasRemoved(&g_mpu_calib, &g_mpu_raw, gyro);
+  meas10 = (int)((SERVO_HOME_DEG + g_mpu_tilt_deg) * 10.0f + 0.5f);
+
+  if ((g_cur_joint == 1U) || (g_cur_joint == 2U))
+  {
+    tgt10 = (int)(g_last_target_deg[g_cur_joint] * 10.0f + 0.5f);
+    err10 = meas10 - tgt10;
+    if (err10 < 0) err10 = -err10;
+
+    printf("[T4] Q%u tgt=%d meas=%d err=%d jog=Q%u st=0x%02X ax=%d ay=%d az=%d g=%d,%d,%d\r\n",
+           (unsigned)(g_cur_joint + 1U), tgt10, meas10, err10,
+           (unsigned)(g_cur_joint + 1U), (unsigned)g_mpu_status,
+           (int)g_mpu_raw.ax, (int)g_mpu_raw.ay, (int)g_mpu_raw.az,
+           (int)gyro[0], (int)gyro[1], (int)gyro[2]);
+  }
+  else
+  {
+    printf("[T4] Q3 tgt=%d meas=%d (jog=非俯仰轴, 误差不适用) st=0x%02X ax=%d ay=%d az=%d\r\n",
+           (int)(g_last_target_deg[2] * 10.0f + 0.5f), meas10,
+           (unsigned)g_mpu_status,
+           (int)g_mpu_raw.ax, (int)g_mpu_raw.ay, (int)g_mpu_raw.az);
+  }
+}
+
+
+/**
+  * @brief I2C 总线硬复位：解掉 F1 硬件 I2C 常见的 BUSY 锁死
+  * @note  从机读到一半被拔线时会一直拉住 SDA，SR2.BUSY 恒为 1，
+  *        此后 HAL_I2C_Mem_Read() 每次都直接返回 HAL_BUSY，单纯重试永远好不了。
+  *        做法：PB6/PB7 临时切成开漏 GPIO，手动打 9 个 SCL 脉冲让从机吐完剩余位，
+  *        再补一个 STOP，然后复位 I2C1 外设并重新初始化，恢复成 AF_OD。
+  */
+static void T4_BusReset(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+  uint8_t  i;
+  volatile uint32_t d;
+
+  HAL_I2C_DeInit(&hi2c1);
+
+  gpio.Pin   = GPIO_PIN_6 | GPIO_PIN_7;
+  gpio.Mode  = GPIO_MODE_OUTPUT_OD;
+  gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(GPIOB, &gpio);
+
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6 | GPIO_PIN_7, GPIO_PIN_SET);
+  for (d = 0U; d < 60U; d++) { }
+
+  for (i = 0U; i < 9U; i++)
+  {
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_RESET);
+    for (d = 0U; d < 60U; d++) { }
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
+    for (d = 0U; d < 60U; d++) { }
+  }
+
+  /* STOP：SCL 为高时 SDA 由低变高 */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
+  for (d = 0U; d < 60U; d++) { }
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
+  for (d = 0U; d < 60U; d++) { }
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET);
+  for (d = 0U; d < 60U; d++) { }
+
+  __HAL_RCC_I2C1_FORCE_RESET();
+  __HAL_RCC_I2C1_RELEASE_RESET();
+  MX_I2C1_Init();
+}
+
+/**
+  * @brief 扫描 I2C 总线 0x08~0x77，结果留在 RAM 供 ST-LINK/SWD 直接读
+  * @note  hits[0x68]=1 -> MPU6050 在默认地址；hits[0x69]=1 -> AD0 被拉高；
+  *        count=0      -> 总线上没有任何器件应答，问题在物理接线/供电/接触，
+  *                        与 I2C 外设配置无关（这一步能把故障范围一刀切开）。
+  */
+static void T4_ScanBus(void)
+{
+  uint8_t addr;
+
+  T4_BusReset();
+
+  for (addr = 0U; addr < 128U; addr++) g_i2c_scan_hits[addr] = 0U;
+  g_i2c_scan_count = 0U;
+
+  for (addr = 0x08U; addr <= 0x77U; addr++)
+  {
+    if (HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)((uint16_t)addr << 1), 1U, 5U) == HAL_OK)
+    {
+      g_i2c_scan_hits[addr] = 1U;
+      g_i2c_scan_count++;
+      printf("[T4] SCAN hit 0x%02X\r\n", (unsigned)addr);
+    }
+  }
+  printf("[T4] SCAN done, hits=%u\r\n", (unsigned)g_i2c_scan_count);
+}
+
+/** 按扫描结果选地址：AD0 接地 0x68，AD0 拉高 0x69；没扫到则保持原值不动 */
+static void T4_SelectAddr(void)
+{
+  if (g_i2c_scan_hits[0x68] != 0U)      g_mpu_addr7 = 0x68U;
+  else if (g_i2c_scan_hits[0x69] != 0U) g_mpu_addr7 = 0x69U;
+
+  if (g_i2c_scan_count != 0U)
+  {
+    MPU6050_SetAddr((uint8_t)((uint16_t)g_mpu_addr7 << 1));
+  }
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -447,6 +728,9 @@ int main(void)
   Servo_HomeAll();
   printf("[T3] 上电回零：四路正走向 %d deg（限速 %u us/拍）\r\n",
          (int)SERVO_HOME_DEG, (unsigned)SERVO_SLEW_US_PER_TICK);
+  g_mpu_tick       = g_servo_tick;
+  g_mpu_print_tick = g_servo_tick;
+  T4_Init();                  /* T4：探测 MPU6050 并启动 5 s 静止零偏校准 */
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -474,6 +758,10 @@ int main(void)
       Servo_Task();
     }
 
+    /* ---------- 1b. T4：50 Hz 读六轴 + 故障安全态；2 Hz 打印 ---------- */
+    T4_Task(now);
+    T4_Print(now);
+
     /* ---------- 2. T3 回零判定：四路都到位后才允许进入后续动作 ---------- */
     if (g_homed == 0U)
     {
@@ -491,7 +779,7 @@ int main(void)
     }
 #if (SERVO_CALIB_MODE != 0U)
     /* ---------- 3a. 安全巡检：每拍只给一路非中位目标 ---------- */
-    else if ((now - g_calib_tick) >= SERVO_CALIB_STEP_MS)
+    else if ((g_mpu_fault == 0U) && ((now - g_calib_tick) >= SERVO_CALIB_STEP_MS))
     {
       uint8_t i;
       uint8_t idx = (uint8_t)(g_calib_step / 2U);
@@ -506,6 +794,8 @@ int main(void)
         (void)Servo_SetJointAngle(i, (i == idx) ? deg : SERVO_HOME_DEG);
       }
 
+      g_cur_joint = idx;      /* T4：本拍点动的关节，用于选择俯仰对比对象 */
+
       printf("[CAL] Q%u -> %d deg (0.1deg), 其余三路保持中位\r\n",
              (unsigned)(idx + 1U), (int)(deg * 10.0f));
 
@@ -517,7 +807,7 @@ int main(void)
     }
 #else
     /* ---------- 3b. 四路独立演示：每一拍给四个互不相同的目标角 ---------- */
-    else if ((now - g_demo_tick) >= SERVO_DEMO_STEP_MS)
+    else if ((g_mpu_fault == 0U) && ((now - g_demo_tick) >= SERVO_DEMO_STEP_MS))
     {
       uint8_t i;
 
