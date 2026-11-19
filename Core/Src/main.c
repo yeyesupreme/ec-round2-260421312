@@ -178,12 +178,15 @@ static uint8_t  g_limit_hit  = 0U;   /* 1 = 本拍有目标角被软限位钳位
 static uint32_t g_led_tick   = 0U;   /* T0 蓝灯 1 Hz 翻转时刻 */
 
 #if (SERVO_CALIB_MODE != 0U)
-/* 安全巡检：每步只让一路在 ±10° 内点动，其余强制保持中位。
- * g_calib_step 取 0~7：step/2 决定动哪一路，step%2 决定摆向低端还是高端。
- * 每拍只给一路非中位目标；换到下一路时上一路同时回中，两者幅度均 ≤10°，
- * 因此不会出现四路同时大动作或电流峰值，也便于辨认肩/肘。 */
-static uint8_t  g_calib_step = 0U;
-static uint32_t g_calib_tick = 0U;
+/* 单关节标定：一次只让一个关节在 ±5° 内来回摆，其余三路锁死中位。
+ * 碰一下 A0→GND（PA0 下降沿）切到下一个关节：夹爪→肘→肩→底座。 */
+static const uint8_t  g_calib_seq[4]   = {3U, 2U, 1U, 0U}; /* Q4夹爪→Q3肘→Q2肩→Q1底座 */
+static const char    *g_calib_name[4]  = {"夹爪", "肘", "肩", "底座"};
+static uint8_t  g_calib_sel   = 0U;   /* g_calib_seq 下标：0=夹爪（默认先调） */
+static uint8_t  g_calib_dir   = 0U;   /* 0=摆低端(-5°)，1=摆高端(+5°) */
+static uint32_t g_calib_tick  = 0U;   /* 摆动换向时刻 */
+static uint8_t  g_key_state   = 1U;   /* PA0 上次电平，内部上拉默认高 */
+static uint32_t g_key_tick    = 0U;   /* 按键消抖计时 */
 #else
 static uint32_t g_demo_tick  = 0U;   /* 演示换姿态时刻 */
 static uint8_t  g_demo_step  = 0U;   /* 当前姿态序号 */
@@ -230,10 +233,43 @@ void SystemClock_Config(void);
 static void T4_BusReset(void);
 static void T4_ScanBus(void);
 static void T4_SelectAddr(void);
+#if (SERVO_CALIB_MODE != 0U)
+static void Calib_KeyTask(uint32_t now);
+#endif
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+#if (SERVO_CALIB_MODE != 0U)
+/**
+  * @brief 单关节标定：检测 PA0（A0）碰 GND 的下降沿，切换当前标定关节
+  * @note  PA0 内部上拉，平时为高；碰 GND 变低。20 ms 消抖避免抖动连跳。
+  *        顺序由 g_calib_seq 决定：夹爪→肘→肩→底座→回到夹爪。
+  */
+static void Calib_KeyTask(uint32_t now)
+{
+  uint8_t lv = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET) ? 1U : 0U;
+
+  if (lv != g_key_state)
+  {
+    if ((now - g_key_tick) >= 20U)
+    {
+      g_key_state = lv;
+      g_key_tick  = now;
+      if (lv == 0U)   /* 下降沿：碰了一下 A0 与 GND */
+      {
+        g_calib_sel  = (uint8_t)((g_calib_sel + 1U) % SERVO_COUNT);
+        g_calib_dir  = 0U;
+        g_calib_tick = now;
+        printf("[KEY] 切换到下一关节：Q%u %s\r\n",
+               (unsigned)(g_calib_seq[g_calib_sel] + 1U),
+               g_calib_name[g_calib_sel]);
+      }
+    }
+  }
+}
+#endif
 
 /**
   * @brief 读取并解释本次复位原因
@@ -812,6 +848,10 @@ int main(void)
 
     uint32_t now = HAL_GetTick();
 
+#if (SERVO_CALIB_MODE != 0U)
+    Calib_KeyTask(now);   /* 碰 A0-GND 切换当前标定关节 */
+#endif
+
     /* ---------- 0. T0 蓝灯 1 Hz 闪烁（半周期 500 ms，灌电流接法直接翻转） ---------- */
     if ((now - g_led_tick) >= 500U)
     {
@@ -842,7 +882,7 @@ int main(void)
         g_homed = 1U;
 #if (SERVO_CALIB_MODE != 0U)
         g_calib_tick = now;
-        printf("[T3] 回零完成，进入安全巡检（单路 ±10 deg 点动）\r\n");
+        printf("[T3] 回零完成，单关节标定：当前 Q4 夹爪 ±5 deg；碰 A0-GND 换下一个\r\n");
 #else
         g_demo_tick = now;
         printf("[T3] 回零完成，进入四路独立演示\r\n");
@@ -850,33 +890,28 @@ int main(void)
       }
     }
 #if (SERVO_CALIB_MODE != 0U)
-    /* ---------- 3a. 安全巡检：每拍只给一路非中位目标 ---------- */
+    /* ---------- 3a. 单关节标定：只让选中一路 ±5° 来回摆，其余锁中位 ---------- */
     else if ((((g_mpu_fault == 0U) || (T2_SENSOR_FREE_DEMO != 0U))) &&
              ((now - g_calib_tick) >= SERVO_CALIB_STEP_MS))
     {
       uint8_t i;
-      uint8_t idx = (uint8_t)(g_calib_step / 2U);
-      float   deg = ((g_calib_step % 2U) == 0U)
+      uint8_t idx = g_calib_seq[g_calib_sel];
+      float   deg = (g_calib_dir == 0U)
                     ? SERVO_CALIB_LOW_DEG : SERVO_CALIB_HIGH_DEG;
 
       g_calib_tick = now;
-      g_calib_step = (uint8_t)((g_calib_step + 1U) % (SERVO_COUNT * 2U));
+      g_calib_dir  = (uint8_t)(1U - g_calib_dir);   /* 每 1.5 s 反向 */
 
       for (i = 0U; i < SERVO_COUNT; i++)
       {
         (void)Servo_SetJointAngle(i, (i == idx) ? deg : SERVO_HOME_DEG);
       }
 
-      g_cur_joint = idx;      /* T4：本拍点动的关节，用于选择俯仰对比对象 */
+      g_cur_joint = idx;      /* T4：本拍点动的关节 */
 
-      /* 标定打印：明确标出关节名与方向，便于目视对照接线与转向 */
-      {
-        static const char *joint_name[SERVO_COUNT] =
-          {"底座", "肩", "肘", "夹爪"};
-        printf("[CAL] Q%u %s -> %d deg (%s5 deg), 其余三路中位\r\n",
-               (unsigned)(idx + 1U), joint_name[idx], (int)(deg * 10.0f),
-               (deg < SERVO_HOME_DEG) ? "-" : "+");
-      }
+      printf("[CAL] 当前 Q%u %s -> %d deg (%s5 deg)，其余三路中位 | 碰 A0-GND 换下一个\r\n",
+             (unsigned)(idx + 1U), g_calib_name[g_calib_sel], (int)(deg * 10.0f),
+             (deg < SERVO_HOME_DEG) ? "-" : "+");
 
       if (g_limit_hit != 0U)
       {
