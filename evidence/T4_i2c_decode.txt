@@ -1,0 +1,40 @@
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
+i2c-1: Address write: 68
+i2c-1: NACK
+i2c-1: Start
