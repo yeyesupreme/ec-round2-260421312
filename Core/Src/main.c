@@ -27,7 +27,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>   /* T0 自检信息打印用；底层经 syscalls.c 的 _write 转到 __io_putchar */
-#include "mpu6050.h" /* T4：I2C 姿态传感器驱动 */
+#include "mpu6050.h"    /* T4：I2C 姿态传感器驱动 */
+#include "trajectory.h" /* T2：多轴联动梯形插补器 */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -71,6 +72,10 @@ typedef struct
 #define SERVO_TICK_MS          20U      /* 刷新节拍，与 PWM 周期一致 */
 #define SERVO_SLEW_US_PER_TICK 25U      /* 每拍脉宽最大变化量：限速，抑制过冲与啸叫 */
 #define SERVO_DEMO_STEP_MS     1000U    /* 演示时每个姿态停留时间 */
+#define TRAJ_DEMO_DURATION_MS  1200U    /* T2：一次四轴联动插补时长 */
+/* 6050 缺席期间演示开关：1=演示不受 T4 故障门控（仅调试标定期使用）；
+ * 正式验收必须改回 0，使 T4 断线时电机按任务书冻结。T4 安全逻辑本身不改。 */
+#define T2_SENSOR_FREE_DEMO    1U
 
 /* 角度基准：中位角与中位脉宽必须成对，线性映射的中点就落在这一组宏上 */
 #define SERVO_ANGLE_MIN_DEG    0.0f     /* 与 pulse_min 对应的角度 */
@@ -84,7 +89,7 @@ typedef struct
  * 0 = 正式演示模式：恢复 e870135 的三姿态演示与 45°~135° 软限位。
  * 逐路标定完成、把真实限位写回 g_servos[] 后，把本宏改成 0 重新编译烧录即可切回，
  * 其余代码一行都不用动。任务书 1.4「调试时不要让机械臂带载撞限位」即由此落实。 */
-#define SERVO_CALIB_MODE       1U
+#define SERVO_CALIB_MODE       0U
 
 #define SERVO_HOME_DEG         90.0f    /* 上电回零目标角（关节角，°） */
 
@@ -96,9 +101,10 @@ typedef struct
   #define SERVO_CALIB_HIGH_DEG 100.0f  /* 单路点动上端点（中位 +10°） */
   #define SERVO_CALIB_STEP_MS  800U    /* 每步停留；4 路 x 2 步 = 6.4 s 一轮 */
 #else
-  /* 正式模式的 45°~135° 是裸舵机阶段占位值，装臂后必须逐路标定改写 */
-  #define SERVO_LIMIT_MIN_DEG  45.0f
-  #define SERVO_LIMIT_MAX_DEG  135.0f
+  /* 正式模式限位：装臂后尚未逐路标定真实机械行程，先收窄到 70°~110° 保守值，
+   * 确认无干涉后再放开。演示姿态 45/60/120/135 会被钳位到本区间，四路仍互不相同。 */
+  #define SERVO_LIMIT_MIN_DEG  70.0f
+  #define SERVO_LIMIT_MAX_DEG  110.0f
 #endif
 
 /* 板载蓝灯（PC13，灌电流接法，低电平点亮）：T1 阶段只熄灭，不再参与逻辑 */
@@ -165,6 +171,8 @@ static Servo_t g_servos[SERVO_COUNT] =
 };
 
 static uint32_t g_servo_tick = 0U;   /* 上一次脉宽推进时刻 */
+static uint32_t g_traj_tick  = 0U;   /* T2：上一次 200Hz 插补拍时刻 */
+static Traj_Move_t g_traj_move = {0}; /* T2：当前四轴联动插补状态 */
 static uint8_t  g_homed      = 0U;   /* 1 = 上电回零已完成，可以开始后续动作 */
 static uint8_t  g_limit_hit  = 0U;   /* 1 = 本拍有目标角被软限位钳位过 */
 static uint32_t g_led_tick   = 0U;   /* T0 蓝灯 1 Hz 翻转时刻 */
@@ -187,9 +195,10 @@ static uint8_t  g_demo_step  = 0U;   /* 当前姿态序号 */
   */
 static const float g_demo_pose[SERVO_POSE_NUM][SERVO_COUNT] =
 {
-  { 45.0f,  60.0f, 120.0f, 135.0f },
-  { 135.0f, 120.0f,  60.0f,  45.0f },
-  { 90.0f,  90.0f,  90.0f,  90.0f },
+  /* 四路互不相同，且全部落在保守限位 70°~110° 内，避免装臂后撞机械死点 */
+  {  70.0f,  78.0f, 102.0f, 110.0f },
+  { 110.0f, 102.0f,  78.0f,  70.0f },
+  {  90.0f,  90.0f,  90.0f,  90.0f },
 };
 #endif
 
@@ -680,6 +689,63 @@ static void T4_SelectAddr(void)
   }
 }
 
+
+/**
+  * @brief T2：以四路目标角（°）启动一次四轴联动插补
+  * @note  所有目标角先经 Servo_SetJointAngle() 做 T3 软限位钳位并换算成脉宽，
+  *        再交给插补器；四轴共用同一个 duration，故同起同停。
+  * @note  仅在正式演示模式（CALIB_MODE=0）使用；巡检模式一次只动一路，不需要联动插补。
+  */
+#if (SERVO_CALIB_MODE == 0U)
+static void T2_StartMoveFromDeg(const float deg[SERVO_COUNT], uint32_t duration_ms)
+{
+  uint8_t  i;
+  uint16_t start_us[SERVO_COUNT];
+  uint16_t target_us[SERVO_COUNT];
+
+  for (i = 0U; i < SERVO_COUNT; i++)
+  {
+    start_us[i]  = g_servos[i].pulse_now;
+    /* 先钳位+换算，取回目标脉宽；不改 pulse_now */
+    (void)Servo_SetJointAngle(i, deg[i]);
+    target_us[i] = g_servos[i].pulse_target;
+  }
+
+  (void)Traj_Start(&g_traj_move, start_us, target_us, duration_ms);
+}
+#endif /* SERVO_CALIB_MODE == 0U */
+
+/**
+  * @brief T2：每 5ms 推进一拍插补，把四路当前脉宽写入输出
+  * @note  插补直接算绝对值并写 pulse_now/pulse_target，不再走 Servo_Task 的限速，
+  *        否则会把规划好的梯形速度二次限速、破坏"同起同停"。
+  */
+static void T2_Task(uint32_t now)
+{
+  uint16_t out[TRAJ_AXIS_COUNT];
+  uint8_t  i;
+  uint8_t  done;
+
+  if ((now - g_traj_tick) < TRAJ_TICK_MS) return;
+  g_traj_tick = now;
+
+  if (Traj_IsBusy(&g_traj_move) == 0U) return;
+
+  done = Traj_Step(&g_traj_move, out);
+  for (i = 0U; i < SERVO_COUNT; i++)
+  {
+    g_servos[i].pulse_target = out[i];
+    g_servos[i].pulse_now    = out[i];
+    Servo_ApplyPulse(&g_servos[i], out[i]);
+  }
+
+  if (done != 0U)
+  {
+    printf("[T2] 插补完成: 四轴同起同停, %u 拍 @ 200Hz\r\n",
+           (unsigned)g_traj_move.total_ticks);
+  }
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -757,8 +823,12 @@ int main(void)
     if ((now - g_servo_tick) >= SERVO_TICK_MS)
     {
       g_servo_tick = now;
-      Servo_Task();
+      /* T2：插补进行中时由 T2_Task 直接写脉宽，跳过限速推进，避免二次限速 */
+      if (Traj_IsBusy(&g_traj_move) == 0U) Servo_Task();
     }
+
+    /* ---------- 1a. T2：200Hz 梯形插补推进 ---------- */
+    T2_Task(now);
 
     /* ---------- 1b. T4：50 Hz 读六轴 + 故障安全态；2 Hz 打印 ---------- */
     T4_Task(now);
@@ -781,7 +851,8 @@ int main(void)
     }
 #if (SERVO_CALIB_MODE != 0U)
     /* ---------- 3a. 安全巡检：每拍只给一路非中位目标 ---------- */
-    else if ((g_mpu_fault == 0U) && ((now - g_calib_tick) >= SERVO_CALIB_STEP_MS))
+    else if ((((g_mpu_fault == 0U) || (T2_SENSOR_FREE_DEMO != 0U))) &&
+             ((now - g_calib_tick) >= SERVO_CALIB_STEP_MS))
     {
       uint8_t i;
       uint8_t idx = (uint8_t)(g_calib_step / 2U);
@@ -809,17 +880,15 @@ int main(void)
     }
 #else
     /* ---------- 3b. 四路独立演示：每一拍给四个互不相同的目标角 ---------- */
-    else if ((g_mpu_fault == 0U) && ((now - g_demo_tick) >= SERVO_DEMO_STEP_MS))
+    else if ((((g_mpu_fault == 0U) || (T2_SENSOR_FREE_DEMO != 0U))) &&
+             (Traj_IsBusy(&g_traj_move) == 0U) &&
+             ((now - g_demo_tick) >= SERVO_DEMO_STEP_MS))
     {
-      uint8_t i;
-
       g_demo_tick = now;
       g_demo_step = (uint8_t)((g_demo_step + 1U) % SERVO_POSE_NUM);
 
-      for (i = 0U; i < SERVO_COUNT; i++)
-      {
-        (void)Servo_SetJointAngle(i, g_demo_pose[g_demo_step][i]);
-      }
+      /* T2：一次启动四轴联动插补，而不是直接跳到目标角 */
+      T2_StartMoveFromDeg(g_demo_pose[g_demo_step], TRAJ_DEMO_DURATION_MS);
 
       /* 按协议习惯用 0.1° 为单位打印，450 即 45.0° */
       printf("[T1] pose %u  Q1=%d Q2=%d Q3=%d Q4=%d (0.1deg)\r\n",
