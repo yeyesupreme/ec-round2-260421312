@@ -101,12 +101,20 @@ typedef struct
  * 若日后仍需找某舵机真实停止点，改回 1U 即可重新启用 5 档手动扫描。 */
 #define SERVO_CENTER_SCAN      0U
 
+/* Q4 夹爪往复摆动测试：从中位转出接近 90° 再回到中位，循环。
+ * 方向取"张开"（角度减小）：1500µs 已是闭合端，往夹紧方向转必打齿。
+ * 幅度留 5° 余量（90→5，不取 0），避免顶到电气端点 500µs。
+ * SWEEP_STEP_MS 为每端停留时间，给足观察齿轮啮合的时间。 */
+#define SERVO_SWEEP_MODE       1U
+#define SERVO_SWEEP_OUT_DEG    5.0f      /* 转出目标角（张开端，留 5° 余量） */
+#define SERVO_SWEEP_STEP_MS    2500U     /* 每端停留 2.5 s */
+
 #define SERVO_HOME_DEG         90.0f     /* 上电回零目标角（关节角，°）= 1500µs 标准中位 */
 
 #if (SERVO_CALIB_MODE != 0U)
-  /* 标定 / 装配对齿模式：限位收紧到中位 ±5°，即使误触发也只有极小动作，
-   * 对齿期间四路静态锁中位，绝不会冲撞齿轮。 */
-  #define SERVO_LIMIT_MIN_DEG  80.0f
+  /* 标定模式限位：往复摆动需覆盖张开端 5°，下限放到 0°；上限仍收在 100°
+   * 防止误往夹紧方向（>90°）转导致打齿。静态对齿时四路仍锁中位。 */
+  #define SERVO_LIMIT_MIN_DEG  0.0f
   #define SERVO_LIMIT_MAX_DEG  100.0f
   /* 夹爪为齿轮组传动，角度被放大数倍，故点动幅度收到中位 ±1°，
    * 对应脉宽仅 ±11µs，先确认这个极小幅度是否仍在齿轮行程内。 */
@@ -202,6 +210,9 @@ static uint8_t  g_key_state   = 1U;   /* PA0 上次电平，内部上拉默认�
 static uint32_t g_key_tick    = 0U;   /* 按键消抖计时 */
 #endif
 static uint32_t g_calib_tick  = 0U;   /* 应用节拍 */
+#if ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_SWEEP_MODE != 0U))
+static uint8_t  g_sweep_phase = 0U;   /* 0=在中位，1=在张开端 */
+#endif
 #if ((SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_CENTER_SCAN != 0U))
 /* 停止点扫描：手动切档。上电停在第 1 档不动，碰一下 A0 进下一档，5 档循环。
  * 节奏完全由用户控制，便于逐档看清是否静止。 */
@@ -961,7 +972,30 @@ int main(void)
     }
 #if (SERVO_CALIB_MODE != 0U)
 #if (SERVO_HOLD_CENTER_MODE != 0U)
-#if (SERVO_CENTER_SCAN != 0U)
+#if (SERVO_SWEEP_MODE != 0U)
+    /* ---------- 3a-sweep. Q4 往复摆动：中位 ↔ 张开端，循环 ----------
+     * 每 2.5 s 切换到另一端，其余三路始终锁中位。转出方向取张开(角度减小)，
+     * 幅度到 5° 留余量，绝不往夹紧端(>90°)走，避免打齿。 */
+    else if ((now - g_calib_tick) >= SERVO_SWEEP_STEP_MS)
+    {
+      uint8_t i;
+      float   target_deg;
+
+      g_calib_tick = now;
+      g_sweep_phase = (uint8_t)(1U - g_sweep_phase);  /* 两端交替 */
+      target_deg = (g_sweep_phase == 0U)
+                 ? SERVO_HOME_DEG        /* 回中位 90° */
+                 : SERVO_SWEEP_OUT_DEG;  /* 转出到张开端 5° */
+
+      for (i = 0U; i < SERVO_COUNT; i++)
+      {
+        (void)Servo_SetJointAngle(i, (i == 3U) ? target_deg : SERVO_HOME_DEG);
+      }
+
+      g_cur_joint = 3U;
+      printf("[SWEEP] Q4 -> %d deg (0.1deg), 其余三路中位\r\n", (int)(target_deg * 10.0f));
+    }
+#elif (SERVO_CENTER_SCAN != 0U)
     /* ---------- 3a-scan. 中位停止点扫描：手动切档，绝不自动跳 ----------
      * 只有 Q4 在当前档位的脉宽上保持，其余三路中位不动。
      * 碰一下 A0→GND 才换下一档，用户可无限观察任意一档。 */
