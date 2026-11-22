@@ -106,7 +106,7 @@ typedef struct
  * 幅度留 5° 余量（90→5，不取 0），避免顶到电气端点 500µs。
  * SWEEP_STEP_MS 为每端停留时间，给足观察齿轮啮合的时间。 */
 #define SERVO_SWEEP_MODE       1U
-#define SERVO_SWEEP_OUT_DEG    5.0f      /* 转出目标角（张开端，留 5° 余量） */
+#define SERVO_SWEEP_OUT_DEG    15.0f     /* 转出目标角（张开端）：90-15=75° 幅度 */
 #define SERVO_SWEEP_STEP_MS    2500U     /* 每端停留 2.5 s */
 
 #define SERVO_HOME_DEG         90.0f     /* 上电回零目标角（关节角，°）= 1500µs 标准中位 */
@@ -985,7 +985,7 @@ int main(void)
       g_sweep_phase = (uint8_t)(1U - g_sweep_phase);  /* 两端交替 */
       target_deg = (g_sweep_phase == 0U)
                  ? SERVO_HOME_DEG        /* 回中位 90° */
-                 : SERVO_SWEEP_OUT_DEG;  /* 转出到张开端 5° */
+                 : SERVO_SWEEP_OUT_DEG;  /* 转出到张开端 15°（幅度 75°） */
 
       for (i = 0U; i < SERVO_COUNT; i++)
       {
