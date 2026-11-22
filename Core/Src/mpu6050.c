@@ -43,7 +43,12 @@ HAL_StatusTypeDef MPU6050_Probe(I2C_HandleTypeDef *hi2c, uint32_t timeout_ms)
   {
     return HAL_ERROR;
   }
-  if (who != MPU6050_WHO_AM_I_VALUE) return HAL_ERROR;
+  /* 接受兼容芯片 ID: 0x68=MPU6050, 0x70=MPU6500, 0x71/0x98=MPU9250系列。
+   * 这些芯片 I2C 地址与寄存器布局兼容, 商家常以 GY-9250/GY-6500 名义发货。 */
+  if ((who != MPU6050_WHO_AM_I_VALUE) &&
+      (who != MPU6050_WHO_ID_MPU6500) &&
+      (who != MPU6050_WHO_ID_MPU9250) &&
+      (who != MPU6050_WHO_ID_MPU9250C)) return HAL_ERROR;
 
   /* 2. 清 SLEEP 位唤醒；随后等内部时钟稳定 */
   if (MPU6050_WriteReg(hi2c, MPU6050_REG_PWR_MGMT_1, 0x00U, timeout_ms) != HAL_OK) return HAL_ERROR;

@@ -17,6 +17,9 @@
 #define MPU6050_ADDR_7BIT        0x68U  /* AD0 接地时的 7 位地址 */
 #define MPU6050_ADDR_8BIT        0xD0U  /* HAL 要求把 7 位地址左移一位：0x68 << 1 */
 #define MPU6050_WHO_AM_I_VALUE   0x68U  /* WHO_AM_I 寄存器固定返回值 */
+#define MPU6050_WHO_ID_MPU6500  0x70U  /* MPU6500 兼容片 (GY-6500/GY-9250 常见) */
+#define MPU6050_WHO_ID_MPU9250  0x71U  /* MPU9250 */
+#define MPU6050_WHO_ID_MPU9250C 0x98U  /* MPU9250 克隆片 */
 #define MPU6050_RAW_LEN          14U    /* 一次读 ACCEL_XOUT_H 起 14 字节 */
 
 #define MPU6050_REG_SMPLRT_DIV   0x19U
