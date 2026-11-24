@@ -11,6 +11,9 @@
 
 #define MPU_RAD_TO_DEG          57.2957795f
 #define MPU_AXIS_LOCK_THRESHOLD 0.05f   /* sin(约 3°)：超过才认为发生了明显转动，用于锁定旋转轴 */
+/* 模块侧装于小臂：俯仰转动的叉积落在 Z 轴。自动锁定在动态采样下曾误判为 Y 轴，
+ * 导致倾角只剩 ±3°（真值 ±18°）。此安装朝向固定，直接锁定 Z 轴，跳过自动判据。 */
+#define MPU_TILT_AXIS_FIXED     2      /* 0=X 1=Y 2=Z */
 
 /* 运行时器件地址：默认 0xD0(0x68)，扫描发现 0x69 时由 MPU6050_SetAddr() 改写 */
 static uint8_t s_dev_addr = MPU6050_ADDR_8BIT;
@@ -98,7 +101,7 @@ void MPU6050_CalibReset(MPU6050_Calib_t *cal)
   cal->ref[0]   = 0.0f;
   cal->ref[1]   = 0.0f;
   cal->ref[2]   = 1.0f;
-  cal->axis     = -1;
+  cal->axis     = MPU_TILT_AXIS_FIXED;
   cal->samples  = 0U;
   cal->ready    = 0U;
 }
@@ -138,7 +141,7 @@ uint8_t MPU6050_CalibFeed(MPU6050_Calib_t *cal, const MPU6050_Raw_t *raw,
     cal->ref[2] = cal->bias[2] / norm;
   }
 
-  cal->axis  = -1;    /* 等第一次明显转动再锁定旋转轴 */
+  cal->axis  = MPU_TILT_AXIS_FIXED;  /* 固定 Z 轴，不用自动锁定 */
   cal->ready = 1U;
   return 1U;
 }

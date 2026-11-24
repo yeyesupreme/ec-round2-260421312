@@ -13,3 +13,5 @@ Release/
 .mxproject
 .settings
 ec_merge.py
+# 临时备份
+*.bak

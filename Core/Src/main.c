@@ -22,6 +22,7 @@
 #include "tim.h"
 #include "usart.h"
 #include "usb_device.h"
+#include "usbd_cdc_if.h"   /* T5a: CDC_Transmit_FS 状态上报 */
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
@@ -29,6 +30,7 @@
 #include <stdio.h>   /* T0 自检信息打印用；底层经 syscalls.c 的 _write 转到 __io_putchar */
 #include "mpu6050.h"    /* T4：I2C 姿态传感器驱动 */
 #include "trajectory.h" /* T2：多轴联动梯形插补器 */
+#include "protocol.h"   /* T5a：通信协议层 */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -61,6 +63,9 @@ typedef struct
 /* USER CODE BEGIN PD */
 
 /* ---------- 工程标识 ---------- */
+/* ---------- T5a 通信参数 ---------- */
+#define PROTO_REPORT_PERIOD_MS  50U     /* 状态上报周期 20Hz（任务书 20~50Hz） */
+#define PROTO_RX_TIMEOUT_MS     3000U   /* 3s 未收到指令/心跳 → status bit5 */
 #define APP_NAME            "ec-round2-260421312"   /* T0 自检打印用 */
 #define UART_TX_TIMEOUT_MS  10U                     /* 单字节发送超时，防止串口异常时卡死 */
 
@@ -105,10 +110,20 @@ typedef struct
  * 方向取"张开"（角度减小）：1500µs 已是闭合端，往夹紧方向转必打齿。
  * 幅度留 5° 余量（90→5，不取 0），避免顶到电气端点 500µs。
  * SWEEP_STEP_MS 为每端停留时间，给足观察齿轮啮合的时间。 */
-#define SERVO_SWEEP_MODE       1U
-#define SERVO_SWEEP_OUT_DEG    15.0f     /* 转出目标角（张开端）：90-15=75° 幅度 */
-#define SERVO_SWEEP_BACK_DEG   100.0f    /* 回程目标角（夹紧端）：仅夹爪往复用，不改全局回零 */
-#define SERVO_SWEEP_STEP_MS    2500U     /* 每端停留 2.5 s */
+#define SERVO_SWEEP_MODE       1U     /* 夹爪往复: 张开15° <-> 回程100°, 每端2.5s */
+
+/* T4 传感器自检模式：1 = 标定模式下仍运行 T4 任务(读六轴/零偏/倾角), 舵机锁中位不动。
+ * 用于 6050 贴装小臂后的安全验证——机械臂不摆动, 无打齿风险。
+ * 验收完成、切正式演示(CALIB_MODE=0)后本宏自然失效。 */
+#define T4_SELFTEST_MODE       1U
+#define SERVO_SWEEP_OUT_DEG    70.0f     /* Q3肘误差测试: 张开端70°(中位-20), 全程≤90安全侧 */
+#define SERVO_SWEEP_BACK_DEG   90.0f     /* Q3肘误差测试: 回中位90° */
+#define SERVO_SWEEP_STEP_MS    2500U     /* 保留兼容 */
+#define SERVO_SWEEP_DEG_PER_TICK 0.90f   /* 每40ms推进0.9°(~10µs,远超舵机死区防粘滑) */
+#define SERVO_SWEEP_LPF_ALPHA  0.30f   /* 舵机指令低通系数: 阶梯目标->连续斜坡, 消除跳停卡顿 */
+#define MPU_TILT_LPF_ALPHA     0.30f   /* 倾角读数低通系数: 滤掉陀螺仪噪声, 稳定测量 */
+#define SERVO_SWEEP_TICK_DIV     2U     /* 向上(往90°回中位, dir=+1): 每2拍40ms, 22.5°/s 保持不变 */
+#define SERVO_SWEEP_TICK_DIV_DOWN 4U     /* 向下(往70°张开端, dir=-1): 每4拍80ms, 11.25°/s 减慢一半 */
 
 #define SERVO_HOME_DEG         90.0f     /* 上电回零目标角（关节角，°）= 1500µs 标准中位 */
 
@@ -212,7 +227,13 @@ static uint32_t g_key_tick    = 0U;   /* 按键消抖计时 */
 #endif
 static uint32_t g_calib_tick  = 0U;   /* 应用节拍 */
 #if ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_SWEEP_MODE != 0U))
-static uint8_t  g_sweep_phase = 0U;   /* 0=在中位，1=在张开端 */
+static float    g_sweep_cur_deg = 90.0f;   /* 连续三角波当前角度(阶梯目标) */
+static float    g_sweep_filt_deg = 90.0f;  /* 低通滤波后的Q3目标角(连续斜坡) */
+static float    g_tilt_filt_deg  = 0.0f;   /* 低通滤波后的倾角 */
+static uint8_t  g_tilt_filt_init = 0U;     /* 倾角滤波首拍直接赋值的标志 */
+static int8_t   g_sweep_dir     = -1;      /* -1=往张开端, +1=回中位 */
+static uint8_t  g_sweep_tick_div  = 0U;    /* 分频: 每5拍推进一次 */
+static uint8_t  g_sweep_print_div = 0U;    /* 打印节流 */
 #endif
 #if ((SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_CENTER_SCAN != 0U))
 /* 停止点扫描：手动切档。上电停在第 1 档不动，碰一下 A0 进下一档，5 档循环。
@@ -257,6 +278,10 @@ static uint32_t g_mpu_rescan_tick = 0U;    /* 故障态重扫节拍 */
 static float    g_last_target_deg[SERVO_COUNT] =
   { SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG };
 #if (SERVO_CALIB_MODE != 0U)
+/* ---------- T5a 通信运行状态 ---------- */
+static uint32_t g_proto_report_tick = 0U;   /* 状态上报节拍 */
+static uint32_t g_proto_last_rx     = 0U;   /* 最近收到有效下行帧时刻；0=从未收到 */
+static uint8_t  g_proto_estop       = 0U;   /* 1=急停生效，拒绝一切新目标 */
 static uint8_t  g_cur_joint = 0U;         /* 当前点动的关节索引 0~3 */
 #else
 static uint8_t  g_cur_joint = 0xFFU;      /* 演示模式四路同动，不指定单一关节 */
@@ -460,6 +485,7 @@ static uint8_t Servo_SetJointAngle(uint8_t idx, float deg)
   uint8_t  clamped = 0U;
 
   if (idx >= SERVO_COUNT) return 0U;
+  if (g_proto_estop != 0U) return 0U;   /* T5a 急停：拒绝新目标，保持冻结姿态 */
 
   s = &g_servos[idx];
 
@@ -624,11 +650,124 @@ static void T4_Init(void)
   * @brief 每 20 ms 读一次六轴；任何一次 NAK / 超时 / 断线都立刻进入安全态
   * @note  校准期间只累加样本，不解算也不打印；故障态下仍持续重试以便自动恢复。
   */
+/** ================= T5a 通信协议 BEGIN ================= */
+/** @brief 脉宽→关节角（Servo_AngleToPulse 的逆运算） */
+static float Servo_PulseToAngle(uint8_t idx)
+{
+  Servo_t *s = &g_servos[idx];
+  float us_per_deg = (float)(s->pulse_max - s->pulse_min)
+                   / (SERVO_ANGLE_MAX_DEG - SERVO_ANGLE_MIN_DEG);
+  float deg = SERVO_ANGLE_MID_DEG
+            + (float)((int32_t)s->pulse_now - (int32_t)SERVO_PULSE_MID_US - (int32_t)s->trim_us)
+            / ((float)s->dir * us_per_deg);
+  if (deg < SERVO_ANGLE_MIN_DEG) deg = SERVO_ANGLE_MIN_DEG;
+  if (deg > SERVO_ANGLE_MAX_DEG) deg = SERVO_ANGLE_MAX_DEG;
+  return deg;
+}
+
+/** @brief 20Hz 状态帧上报（USB CDC），status 按任务书 bit 定义组装 */
+static void T5_ReportTask(uint32_t now)
+{
+  /* static 缓冲：CDC_Transmit_FS 异步发送，函数返回后 buffer 不能失效 */
+  static uint8_t frame[PROTO_FRAME_MAX];
+  int16_t q_act[4];
+  int16_t q_tgt[4];
+  int16_t pitch;
+  uint8_t status;
+  uint16_t len;
+  uint8_t i;
+
+  if ((now - g_proto_report_tick) < PROTO_REPORT_PERIOD_MS) return;
+  g_proto_report_tick = now;
+
+  for (i = 0U; i < SERVO_COUNT; i++)
+  {
+    q_act[i] = (int16_t)(Servo_PulseToAngle(i) * 10.0f + 0.5f);
+    q_tgt[i] = (int16_t)(g_last_target_deg[i] * 10.0f + 0.5f);
+  }
+  pitch = (int16_t)(g_mpu_tilt_deg * 10.0f + (g_mpu_tilt_deg >= 0.0f ? 0.5f : -0.5f));
+
+  status = g_mpu_status;                       /* 已含 bit2 故障 / bit4 I2C 失效 */
+  if (g_proto_estop != 0U) status |= PROTO_STS_FAULT;
+  if ((g_proto_last_rx != 0U) && ((now - g_proto_last_rx) > PROTO_RX_TIMEOUT_MS))
+    status |= PROTO_STS_CMD_TIMEOUT;
+  for (i = 0U; i < SERVO_COUNT; i++)
+  {
+    if (g_servos[i].pulse_now != g_servos[i].pulse_target) { status |= PROTO_STS_MOVING; break; }
+  }
+  if (g_homed == 0U) status |= PROTO_STS_HOMING;
+  /* bit0=0 手动模式（当前标定固件为手动） */
+
+  len = Proto_BuildStatus(frame, q_act, q_tgt, pitch, status);
+  (void)CDC_Transmit_FS(frame, (uint16_t)len);   /* 忙则丢弃本拍，下一拍再发 */
+}
+
+/* ---- 下行指令回调 ---- */
+static void Proto_OnTarget(const int16_t q[4], uint16_t duration, uint8_t profile)
+{
+  uint8_t i;
+  g_proto_last_rx = HAL_GetTick();
+  (void)duration;   /* 预留给 T2 插补：duration=0 按最大速度 */
+  (void)profile;
+  if (g_proto_estop != 0U) return;              /* 急停中不执行 */
+  for (i = 0U; i < SERVO_COUNT; i++)
+  {
+    (void)Servo_SetJointAngle(i, (float)q[i] / 10.0f);  /* 经软限位钳位，安全 */
+  }
+}
+
+static void Proto_OnMode(uint8_t mode)
+{
+  g_proto_last_rx = HAL_GetTick();
+  if (mode == 3U)                              /* 3 = 清除故障 */
+  {
+    g_proto_estop = 0U;
+    g_limit_hit   = 0U;
+  }
+  /* 0手动/1自动/2回零：模式由 CALIB_MODE 编译期决定，此处仅记录 */
+}
+
+static void Proto_OnEstop(uint8_t stop)
+{
+  uint8_t i;
+  g_proto_last_rx = HAL_GetTick();
+  if (stop != 0U)
+  {
+    g_proto_estop = 1U;
+    for (i = 0U; i < SERVO_COUNT; i++)
+      g_servos[i].pulse_target = g_servos[i].pulse_now;  /* 冻结在当前姿态 */
+  }
+  else
+  {
+    g_proto_estop = 0U;
+  }
+}
+
+static void Proto_OnHeartbeat(uint8_t seq)
+{
+  static uint8_t f[5];
+  g_proto_last_rx = HAL_GetTick();
+  f[0] = PROTO_SOF; f[1] = PROTO_MSG_HEARTBEAT; f[2] = 1U; f[3] = seq;
+  f[4] = Proto_CRC8(f, 4U);
+  (void)CDC_Transmit_FS(f, 5U);
+}
+
+static void Proto_OnVersion(void)
+{
+  static uint8_t f[6];
+  g_proto_last_rx = HAL_GetTick();
+  f[0] = PROTO_SOF; f[1] = PROTO_MSG_VERSION; f[2] = 2U; f[3] = 0x01U; f[4] = 0x00U;
+  f[5] = Proto_CRC8(f, 5U);
+  (void)CDC_Transmit_FS(f, 6U);
+}
+
+/* ================= T5a 通信协议 END ================= */
+
 static void T4_Task(uint32_t now)
 {
   /* 标定模式（SERVO_CALIB_MODE=1）下不跑 T4：MPU6050 故障时每秒扫 112 个 I²C
    * 地址、每个最多等 5ms，会拖慢主循环导致舵机推进明显卡顿。标定与 MPU 无关。 */
-#if (SERVO_CALIB_MODE != 0U)
+#if (SERVO_CALIB_MODE != 0U) && (T4_SELFTEST_MODE == 0U)
   (void)now;
   return;
 #endif
@@ -677,7 +816,20 @@ static void T4_Task(uint32_t now)
     return;
   }
 
-  g_mpu_tilt_deg = MPU6050_TiltDeg(&g_mpu_calib, &g_mpu_raw, MPU_TILT_SIGN);
+  {
+    float tilt_raw = MPU6050_TiltDeg(&g_mpu_calib, &g_mpu_raw, MPU_TILT_SIGN);
+    /* 一阶低通: 首拍直接赋值避免从0爬升, 之后每拍逼近30%滤掉抖动 */
+    if (g_tilt_filt_init == 0U)
+    {
+      g_tilt_filt_deg = tilt_raw;
+      g_tilt_filt_init = 1U;
+    }
+    else
+    {
+      g_tilt_filt_deg += MPU_TILT_LPF_ALPHA * (tilt_raw - g_tilt_filt_deg);
+    }
+    g_mpu_tilt_deg = g_tilt_filt_deg;
+  }
 }
 
 /**
@@ -897,6 +1049,12 @@ int main(void)
   MX_TIM3_Init();
   MX_I2C1_Init();
   MX_USB_DEVICE_Init();
+  {
+    static const Proto_Callbacks_t proto_cb = {
+      Proto_OnTarget, Proto_OnMode, Proto_OnEstop, Proto_OnHeartbeat, Proto_OnVersion
+    };
+    Proto_RegisterCallbacks(&proto_cb);
+  }
   /* USER CODE BEGIN 2 */
   LED_OFF();                                    /* T0：从灭开始，主循环里 1 Hz 翻转 */
   Servo_InitAll();                              /* 四路 PWM 全部启动，先给中位 1.5ms */
@@ -955,6 +1113,8 @@ int main(void)
     /* ---------- 1b. T4：50 Hz 读六轴 + 故障安全态；2 Hz 打印 ---------- */
     T4_Task(now);
     T4_Print(now);
+    /* ---------- 1c. T5a: 20Hz 状态帧上报（USB CDC） ---------- */
+    T5_ReportTask(now);
 
     /* ---------- 2. T3 回零判定：四路都到位后才允许进入后续动作 ---------- */
     if (g_homed == 0U)
@@ -977,24 +1137,45 @@ int main(void)
     /* ---------- 3a-sweep. Q4 往复摆动：中位 ↔ 张开端，循环 ----------
      * 每 2.5 s 切换到另一端，其余三路始终锁中位。转出方向取张开(角度减小)，
      * 幅度到 5° 留余量，绝不往夹紧端(>90°)走，避免打齿。 */
-    else if ((now - g_calib_tick) >= SERVO_SWEEP_STEP_MS)
+    else if ((now - g_calib_tick) >= SERVO_TICK_MS)
     {
       uint8_t i;
-      float   target_deg;
 
       g_calib_tick = now;
-      g_sweep_phase = (uint8_t)(1U - g_sweep_phase);  /* 两端交替 */
-      target_deg = (g_sweep_phase == 0U)
-                 ? SERVO_SWEEP_BACK_DEG  /* 回程到夹紧端 100° */
-                 : SERVO_SWEEP_OUT_DEG;  /* 转出到张开端 15° */
+
+      /* Q3肘误差测试: 每步推进0.9°(~10µs,远超死区防粘滑); 向上40ms/步, 向下80ms/步,
+       * 到端点平滑反向, 其余三路锁中位。幅度90↔70全程≤90°, 不打齿。 */
+      if (++g_sweep_tick_div >= ((g_sweep_dir < 0) ? SERVO_SWEEP_TICK_DIV_DOWN : SERVO_SWEEP_TICK_DIV))
+      {
+        g_sweep_tick_div = 0U;
+        g_sweep_cur_deg += (float)g_sweep_dir * SERVO_SWEEP_DEG_PER_TICK;
+        if (g_sweep_cur_deg <= SERVO_SWEEP_OUT_DEG)
+        {
+          g_sweep_cur_deg = SERVO_SWEEP_OUT_DEG;
+          g_sweep_dir = +1;
+        }
+        else if (g_sweep_cur_deg >= SERVO_SWEEP_BACK_DEG)
+        {
+          g_sweep_cur_deg = SERVO_SWEEP_BACK_DEG;
+          g_sweep_dir = -1;
+        }
+      }
+
+      /* 一阶低通: 阶梯目标 g_sweep_cur_deg 经滤波后成为连续斜坡 g_sweep_filt_deg,
+       * 每拍只逼近 30%, 舵机连续跟随而非"跳到位后静止", 消除上下运动卡顿。 */
+      g_sweep_filt_deg += SERVO_SWEEP_LPF_ALPHA * (g_sweep_cur_deg - g_sweep_filt_deg);
 
       for (i = 0U; i < SERVO_COUNT; i++)
       {
-        (void)Servo_SetJointAngle(i, (i == 3U) ? target_deg : SERVO_HOME_DEG);
+        (void)Servo_SetJointAngle(i, (i == 2U) ? g_sweep_filt_deg : SERVO_HOME_DEG);
       }
 
-      g_cur_joint = 3U;
-      printf("[SWEEP] Q4 -> %d deg (0.1deg), 其余三路中位\r\n", (int)(target_deg * 10.0f));
+      g_cur_joint = 2U;
+      if ((g_sweep_print_div++ % 25U) == 0U)
+      {
+        printf("[SWEEP] Q3 elbow -> %d deg (0.1deg), dir=%d\r\n",
+               (int)(g_sweep_cur_deg * 10.0f), (int)g_sweep_dir);
+      }
     }
 #elif (SERVO_CENTER_SCAN != 0U)
     /* ---------- 3a-scan. 中位停止点扫描：手动切档，绝不自动跳 ----------
