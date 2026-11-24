@@ -117,6 +117,7 @@ CRC8 已按任务书示例帧核对：状态帧（底座 90°、肩 140°、肘 
 |---|---|
 | `tools/proto_selftest.py` | 离线自测：用任务书示例帧核对 CRC8、组帧、状态帧解析、错帧丢弃（无需硬件） |
 | `tools/proto_monitor.py` | 上位机监控：实时解析 0x10 状态帧、统计帧率/最大帧间隔/CRC 错误；可下发 0x20/0x21/0x22/0x23/0x24 |
+| `tools/hotplug_test.py` | 热插拔测试：测量「端口重现→首帧」的固件恢复上报延迟（判据 ≤1 s） |
 
 ````bash
 python tools/proto_selftest.py                      # 离线自测，预期「全部通过」
