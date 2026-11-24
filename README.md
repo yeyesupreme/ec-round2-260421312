@@ -111,6 +111,20 @@ CRC8 已按任务书示例帧核对：状态帧（底座 90°、肩 140°、肘 
 设计约定（与任务书 4.2 一致）：**协议解析代码只写一份**，CDC 与 Custom HID 各自只实现
 "发送一帧 / 轮询收一帧"的传输层接口，不复制解析逻辑。
 
+### 5.1 上位机工具（`tools/`）
+
+| 脚本 | 用途 |
+|---|---|
+| `tools/proto_selftest.py` | 离线自测：用任务书示例帧核对 CRC8、组帧、状态帧解析、错帧丢弃（无需硬件） |
+| `tools/proto_monitor.py` | 上位机监控：实时解析 0x10 状态帧、统计帧率/最大帧间隔/CRC 错误；可下发 0x20/0x21/0x22/0x23/0x24 |
+
+````bash
+python tools/proto_selftest.py                      # 离线自测，预期「全部通过」
+pip install pyserial
+python tools/proto_monitor.py --list                # 插上板子 USB 后查串口
+python tools/proto_monitor.py --port COM5 --duration 600   # 10 分钟无丢帧统计
+````
+
 ## 6 代码结构
 
 | 文件 | 职责 |
