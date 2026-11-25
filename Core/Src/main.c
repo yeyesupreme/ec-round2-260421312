@@ -110,7 +110,7 @@ typedef struct
  * 方向取"张开"（角度减小）：1500µs 已是闭合端，往夹紧方向转必打齿。
  * 幅度留 5° 余量（90→5，不取 0），避免顶到电气端点 500µs。
  * SWEEP_STEP_MS 为每端停留时间，给足观察齿轮啮合的时间。 */
-#define SERVO_SWEEP_MODE       1U     /* 夹爪往复: 张开15° <-> 回程100°, 每端2.5s */
+#define SERVO_SWEEP_MODE       1U     /* 1=开启Q3肘往复90↔70, 用于T4误差测量 */
 
 /* T4 传感器自检模式：1 = 标定模式下仍运行 T4 任务(读六轴/零偏/倾角), 舵机锁中位不动。
  * 用于 6050 贴装小臂后的安全验证——机械臂不摆动, 无打齿风险。
@@ -159,7 +159,9 @@ typedef struct
 #define MPU_I2C_TIMEOUT_MS     10U      /* 单次读写超时：远小于 1 s 故障窗口 */
 #define MPU_READ_PERIOD_MS     20U      /* 50 Hz 采样，与舵机刷新节拍同频 */
 #define MPU_CALIB_SAMPLES      250U     /* 250 x 20 ms = 5 s 静止零偏（注意事项 5-5） */
-#define MPU_TILT_SIGN          (+1.0f)  /* 模块装反导致倾角反向时改为 -1.0f，算法不动 */
+#define MPU_CALIB_APPROACH_DEG 8.0f     /* 零偏前消隙预偏：先到 90-8=82°，再从下方回到 90° */
+#define MPU_CALIB_SETTLE_MS    1500U    /* 回中后机械停稳等待，之后才开始 5 s 零偏采样 */
+#define MPU_TILT_SIGN          (-1.0f)  /* 实测倾角方向与指令相反，取 -1 对齐（标定 2026-11-25） */
 #define MPU_RECOVER_HITS       5U       /* 连续 5 次读成功且重新配置成功才解除故障 */
 #define MPU_PRINT_PERIOD_MS    500U     /* 2 Hz 打印，避免 printf 长期占用控制节拍 */
 #define MPU_RESCAN_PERIOD_MS   1000U    /* 故障态每隔 1 s 清总线并重扫，支持热插恢复 */
@@ -229,8 +231,6 @@ static uint32_t g_calib_tick  = 0U;   /* 应用节拍 */
 #if ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_SWEEP_MODE != 0U))
 static float    g_sweep_cur_deg = 90.0f;   /* 连续三角波当前角度(阶梯目标) */
 static float    g_sweep_filt_deg = 90.0f;  /* 低通滤波后的Q3目标角(连续斜坡) */
-static float    g_tilt_filt_deg  = 0.0f;   /* 低通滤波后的倾角 */
-static uint8_t  g_tilt_filt_init = 0U;     /* 倾角滤波首拍直接赋值的标志 */
 static int8_t   g_sweep_dir     = -1;      /* -1=往张开端, +1=回中位 */
 static uint8_t  g_sweep_tick_div  = 0U;    /* 分频: 每5拍推进一次 */
 static uint8_t  g_sweep_print_div = 0U;    /* 打印节流 */
@@ -271,10 +271,15 @@ static uint8_t  g_mpu_fault      = 0U;    /* 1 = I2C 故障安全态 */
 static uint8_t  g_mpu_recover    = 0U;    /* 恢复观察期的连续成功次数 */
 static uint8_t  g_mpu_status     = 0U;    /* 对应协议 0x10 帧 status 字节 */
 static float    g_mpu_tilt_deg   = 0.0f;  /* 相对零偏姿态的有符号倾角 */
+static float    g_tilt_filt_deg  = 0.0f;   /* 低通滤波后的倾角（T4 用，独立于 sweep 模式） */
+static uint8_t  g_tilt_filt_init = 0U;     /* 倾角滤波首拍直接赋值的标志 */
 static uint8_t  g_i2c_scan_hits[128];      /* 地址扫描位图：1=该地址有 ACK，供 SWD 诊断 */
 static uint8_t  g_i2c_scan_count = 0U;     /* 扫描命中的器件个数；0=物理链路没通 */
 static uint8_t  g_mpu_addr7      = 0x68U;  /* 实际采用的 7 位地址 0x68 / 0x69 */
 static uint32_t g_mpu_rescan_tick = 0U;    /* 故障态重扫节拍 */
+static uint8_t  g_calib_prep      = 0U;    /* 零偏前置状态机: 0发预偏 1等预偏到位 2回中停稳 3采样 */
+static uint32_t g_calib_prep_tick = 0U;    /* 零偏前置计时 */
+static uint8_t  g_manual_hold     = 0U;    /* 1=上位机接管, Q3保持0x20指定角, 不自动sweep */
 static float    g_last_target_deg[SERVO_COUNT] =
   { SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG };
 #if (SERVO_CALIB_MODE != 0U)
@@ -627,6 +632,8 @@ static void T4_Recover(void)
 static void T4_Init(void)
 {
   MPU6050_CalibReset(&g_mpu_calib);
+  g_calib_prep      = 0U;   /* 零偏前置：先让肘关节真实回中位再采基准 */
+  g_calib_prep_tick = 0U;
 
   T4_ScanBus();      /* 先扫总线：结果留 RAM，SWD 可直接读，不依赖串口 */
   T4_SelectAddr();   /* AD0 被拉高时器件地址变成 0x69，自动适配 */
@@ -634,7 +641,8 @@ static void T4_Init(void)
   if (MPU6050_Probe(&hi2c1, MPU_I2C_TIMEOUT_MS) == HAL_OK)
   {
     printf("[T4] WHO_AM_I=0x68 OK, I2C1 400kHz (PB6=SCL / PB7=SDA)\r\n");
-    printf("[T4] 静止零偏校准 %u 拍 (约 %u s), 请勿移动机械臂\r\n",
+    printf("[T4] 先令肘关节 %u°->中位 90° 消隙停稳, 再采 %u 拍零偏(约 %u s)\r\n",
+           (unsigned)(SERVO_HOME_DEG - MPU_CALIB_APPROACH_DEG),
            (unsigned)MPU_CALIB_SAMPLES,
            (unsigned)((MPU_CALIB_SAMPLES * MPU_READ_PERIOD_MS) / 1000U));
   }
@@ -710,6 +718,7 @@ static void Proto_OnTarget(const int16_t q[4], uint16_t duration, uint8_t profil
   (void)duration;   /* 预留给 T2 插补：duration=0 按最大速度 */
   (void)profile;
   if (g_proto_estop != 0U) return;              /* 急停中不执行 */
+  g_manual_hold = 1U;                           /* 收到目标角即接管，退出自动 sweep */
   for (i = 0U; i < SERVO_COUNT; i++)
   {
     (void)Servo_SetJointAngle(i, (float)q[i] / 10.0f);  /* 经软限位钳位，安全 */
@@ -724,7 +733,23 @@ static void Proto_OnMode(uint8_t mode)
     g_proto_estop = 0U;
     g_limit_hit   = 0U;
   }
-  /* 0手动/1自动/2回零：模式由 CALIB_MODE 编译期决定，此处仅记录 */
+  else if (mode == 0U)                         /* 0 = 手动：保持 0x20 下发的角度 */
+  {
+    g_manual_hold = 1U;
+  }
+  else if (mode == 1U)                         /* 1 = 自动：恢复往复 sweep */
+  {
+    g_manual_hold = 0U;
+  }
+  else if (mode == 2U)                         /* 2 = 就地重新校准：以当前姿态为零点 */
+  {
+    MPU6050_CalibReset(&g_mpu_calib);
+    g_calib_prep      = 2U;   /* 跳过预偏回中，直接采当前姿态 */
+    g_tilt_filt_init  = 0U;
+    g_mpu_tilt_deg    = 0.0f;
+    g_manual_hold     = 1U;   /* 保持当前姿态，不让 sweep 动 */
+    printf("[T4] 就地重新校准：以当前姿态为零点, 5 s 后生效\r\n");
+  }
 }
 
 static void Proto_OnEstop(uint8_t stop)
@@ -802,6 +827,38 @@ static void T4_Task(uint32_t now)
 
   if (g_mpu_calib.ready == 0U)
   {
+    /* 零偏必须在"真实机械中位"采：上电前臂停在上次任意角度，若上电即采，
+     * 基准就会记在那个姿态，导致实测角整体偏移（实测偏约 +22° 即此因）。
+     * 前置动作：先把肘关节推离中位到 82° 消除齿轮间隙，再回到 90° 停稳
+     * 1.5 s，让连杆与舵盘完全落位，然后才开始 250 拍零偏采样。 */
+    if (g_calib_prep < 2U)
+    {
+      uint16_t prep_pulse = (g_calib_prep == 0U)
+        ? Servo_AngleToPulse(&g_servos[2U], SERVO_HOME_DEG - MPU_CALIB_APPROACH_DEG)
+        : Servo_AngleToPulse(&g_servos[2U], SERVO_HOME_DEG);
+
+      if (g_servos[2U].pulse_target != prep_pulse)
+      {
+        Servo_SetPulse(&g_servos[2U], prep_pulse);
+        g_calib_prep_tick = now;
+      }
+      else if (((now - g_calib_prep_tick) >= MPU_CALIB_SETTLE_MS) &&
+               (g_servos[2U].pulse_now == prep_pulse))
+      {
+        if (g_calib_prep == 0U)
+        {
+          g_calib_prep = 1U;
+        }
+        else
+        {
+          g_calib_prep = 2U;   /* 已在中位停稳，允许采样零偏 */
+          printf("[T4] 肘关节已回中位 90° 停稳, 开始零偏校准\r\n");
+        }
+        g_calib_prep_tick = now;
+      }
+      return;
+    }
+
     if (MPU6050_CalibFeed(&g_mpu_calib, &g_mpu_raw, MPU_CALIB_SAMPLES) != 0U)
     {
       /* 不用 %f：newlib-nano 默认未开启浮点格式化，统一放大成整数打印 */
@@ -1137,7 +1194,9 @@ int main(void)
     /* ---------- 3a-sweep. Q4 往复摆动：中位 ↔ 张开端，循环 ----------
      * 每 2.5 s 切换到另一端，其余三路始终锁中位。转出方向取张开(角度减小)，
      * 幅度到 5° 留余量，绝不往夹紧端(>90°)走，避免打齿。 */
-    else if ((now - g_calib_tick) >= SERVO_TICK_MS)
+    /* T4 零偏校准需静止 5 s。校准完成前不推进往复，否则基准在运动中采样会失真，导致 pitch 不跟随。
+     * T4_SELFTEST_MODE=0（T4 不运行）时不加此约束，保持原行为。 */
+    else if (((now - g_calib_tick) >= SERVO_TICK_MS) && (g_manual_hold == 0U) && ((T4_SELFTEST_MODE == 0U) || (g_mpu_calib.ready != 0U)))
     {
       uint8_t i;
 

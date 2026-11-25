@@ -185,12 +185,14 @@ float MPU6050_TiltDeg(MPU6050_Calib_t *cal, const MPU6050_Raw_t *raw, float sign
     }
   }
 
-  if (cal->axis == 0)       cross_axis = crx;
-  else if (cal->axis == 1)  cross_axis = cry;
-  else if (cal->axis == 2)  cross_axis = crz;
-  else                      return 0.0f;   /* 尚未动过：相对零偏姿态倾角为 0 */
+  /* 用三维夹角（atan2(|ref×cur|, ref·cur)）而非单一轴分量。
+   * 单轴投影假设传感器某轴与机械转轴严格重合；模块手贴在小臂上必然有安装倾角，
+   * 投影会按 cos(安装偏差) 压缩读数（实测斜率仅 0.757）。三维夹角与安装朝向无关，
+   * 只要 cur 由 ref 绕关节轴旋转得到，结果就是真实关节转角。 */
+  (void)cross_axis;
+  mag = sqrtf(crx * crx + cry * cry + crz * crz);
 
-  return atan2f(cross_axis, dot) * MPU_RAD_TO_DEG * sign;
+  return atan2f(mag, dot) * MPU_RAD_TO_DEG * sign;
 }
 
 void MPU6050_GyroBiasRemoved(const MPU6050_Calib_t *cal, const MPU6050_Raw_t *raw,
