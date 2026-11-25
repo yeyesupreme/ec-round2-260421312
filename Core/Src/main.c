@@ -110,20 +110,33 @@ typedef struct
  * 方向取"张开"（角度减小）：1500µs 已是闭合端，往夹紧方向转必打齿。
  * 幅度留 5° 余量（90→5，不取 0），避免顶到电气端点 500µs。
  * SWEEP_STEP_MS 为每端停留时间，给足观察齿轮啮合的时间。 */
-#define SERVO_SWEEP_MODE       1U     /* 1=开启Q3肘往复90↔70, 用于T4误差测量 */
+#define SERVO_SWEEP_MODE       1U     /* 1=开启Q4夹爪单独往复90↔60(幅度30°), 其余三路锁中位; 0=走3a-hold静态中位 */
 
 /* T4 传感器自检模式：1 = 标定模式下仍运行 T4 任务(读六轴/零偏/倾角), 舵机锁中位不动。
  * 用于 6050 贴装小臂后的安全验证——机械臂不摆动, 无打齿风险。
  * 验收完成、切正式演示(CALIB_MODE=0)后本宏自然失效。 */
-#define T4_SELFTEST_MODE       1U
-#define SERVO_SWEEP_OUT_DEG    70.0f     /* Q3肘误差测试: 张开端70°(中位-20), 全程≤90安全侧 */
-#define SERVO_SWEEP_BACK_DEG   90.0f     /* Q3肘误差测试: 回中位90° */
-#define SERVO_SWEEP_STEP_MS    2500U     /* 保留兼容 */
-#define SERVO_SWEEP_DEG_PER_TICK 0.90f   /* 每40ms推进0.9°(~10µs,远超舵机死区防粘滑) */
-#define SERVO_SWEEP_LPF_ALPHA  0.30f   /* 舵机指令低通系数: 阶梯目标->连续斜坡, 消除跳停卡顿 */
+#define T4_SELFTEST_MODE       0U
+/* 往复目标选择：0=三路(Q1/Q3/Q4, Q2锁中位); 1=仅Q2大臂(标定采样); 2=四路全动(整机演示) */
+#define SWEEP_TARGET  2U
+
+/* 三路独立往复端点（关节角,°）：到端点自动反向，Q2大臂始终锁中位 */
+#define SWEEP_Q1_LO  20.0f    /* Q1 底座: 最左 */
+#define SWEEP_Q1_HI 150.0f    /* Q1 底座: 最右 */
+#define SWEEP_Q3_LO  60.0f    /* Q3 小臂: 最低 */
+#define SWEEP_Q3_HI 100.0f    /* Q3 小臂: 最高 */
+#define SWEEP_Q4_LO  55.0f    /* Q4 夹爪: 张开端 */
+#define SWEEP_Q4_HI 115.0f    /* Q4 夹爪: 闭合端(>90夹紧方向,注意打齿) */
+/* Q2 大臂往复端点：50°↔120° */
+#define SWEEP_Q2_LO  50.0f
+#define SWEEP_Q2_HI 120.0f
+/* Q2 单程定位（SWEEP_TARGET=1 时生效）：
+ * SWEEP_Q2_SINGLE_EN=1 时 Q2 直接走到 SWEEP_Q2_SINGLE_DEG10/10 度后静止(不往复)；
+ * =0 时按 80↔100 往复。目标角单位 0.1°：0=0.0°, 500=50.0°, 1100=110.0°。 */
+#define SWEEP_Q2_SINGLE_EN     0
+#define SWEEP_Q2_SINGLE_DEG10  0
+#define SERVO_SWEEP_DEG_PER_TICK 2.00f   /* 三路往复每步2°(~22µs,远超死区防粘滑) */
 #define MPU_TILT_LPF_ALPHA     0.30f   /* 倾角读数低通系数: 滤掉陀螺仪噪声, 稳定测量 */
-#define SERVO_SWEEP_TICK_DIV     2U     /* 向上(往90°回中位, dir=+1): 每2拍40ms, 22.5°/s 保持不变 */
-#define SERVO_SWEEP_TICK_DIV_DOWN 4U     /* 向下(往70°张开端, dir=-1): 每4拍80ms, 11.25°/s 减慢一半 */
+#define SERVO_SWEEP_TICK_DIV     2U     /* 每2拍(40ms)推进一步 => 50°/s, 三路一致 */
 
 #define SERVO_HOME_DEG         90.0f     /* 上电回零目标角（关节角，°）= 1500µs 标准中位 */
 
@@ -203,10 +216,10 @@ typedef struct
 static Servo_t g_servos[SERVO_COUNT] =
 {
   /*            通道          方向  零位µs  回零角          限位下限            限位上限 */
-  SERVO_ENTRY(TIM_CHANNEL_1,  +1,     0,  SERVO_HOME_DEG, SERVO_LIMIT_MIN_DEG, SERVO_LIMIT_MAX_DEG),
-  SERVO_ENTRY(TIM_CHANNEL_2,  +1,     0,  SERVO_HOME_DEG, SERVO_LIMIT_MIN_DEG, SERVO_LIMIT_MAX_DEG),
+  SERVO_ENTRY(TIM_CHANNEL_1,  -1,     0,  SERVO_HOME_DEG, 0.0f, 180.0f),  /* Q1底座: 旋转轴无死点, 放开到满行程0~180°做标定 */
+  SERVO_ENTRY(TIM_CHANNEL_2,  -1,     0,  SERVO_HOME_DEG, 0.0f, 120.0f),  /* Q2大臂: dir=-1=角度减小向下; 限位0~120°供50~120往复 */
   SERVO_ENTRY(TIM_CHANNEL_3,  +1,     0,  SERVO_HOME_DEG, SERVO_LIMIT_MIN_DEG, SERVO_LIMIT_MAX_DEG),
-  SERVO_ENTRY(TIM_CHANNEL_4,  +1,     0,  SERVO_HOME_DEG, SERVO_LIMIT_MIN_DEG, SERVO_LIMIT_MAX_DEG),
+  SERVO_ENTRY(TIM_CHANNEL_4,  +1,     0,  SERVO_HOME_DEG, 0.0f, 115.0f),  /* Q4夹爪: 上限115°供55~115往复, 注意>90为夹紧方向勿打齿 */
 };
 
 static uint32_t g_servo_tick = 0U;   /* 上一次脉宽推进时刻 */
@@ -229,11 +242,21 @@ static uint32_t g_key_tick    = 0U;   /* 按键消抖计时 */
 #endif
 static uint32_t g_calib_tick  = 0U;   /* 应用节拍 */
 #if ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_SWEEP_MODE != 0U))
-static float    g_sweep_cur_deg = 90.0f;   /* 连续三角波当前角度(阶梯目标) */
-static float    g_sweep_filt_deg = 90.0f;  /* 低通滤波后的Q3目标角(连续斜坡) */
-static int8_t   g_sweep_dir     = -1;      /* -1=往张开端, +1=回中位 */
-static uint8_t  g_sweep_tick_div  = 0U;    /* 分频: 每5拍推进一次 */
+/* 往复状态：索引即关节号 Q1/Q2/Q3/Q4。SWEEP_TARGET=1 时只有 Q2 往复, 其余锁中位 */
+static const float g_sweep_lo[4] = {SWEEP_Q1_LO, SWEEP_Q2_LO, SWEEP_Q3_LO, SWEEP_Q4_LO};
+static const float g_sweep_hi[4] = {SWEEP_Q1_HI, SWEEP_Q2_HI, SWEEP_Q3_HI, SWEEP_Q4_HI};
+static float    g_sweep_cur[4]  = {90.0f, 90.0f, 90.0f, 90.0f};
+static int8_t   g_sweep_dir[4]  = {-1, -1, -1, -1};  /* -1=往下限, +1=往上限 */
+static uint8_t  g_sweep_tick_div  = 0U;    /* 分频计数 */
 static uint8_t  g_sweep_print_div = 0U;    /* 打印节流 */
+/* 重复定位精度自动采样（SWEEP_TARGET=1 时生效）：到底端停 2s 记一次倾角, 满 10 次停止 */
+static volatile float g_rep_meas[10] = {0};  /* volatile: 只写不读也要保留, 供 SWD 读出 */
+static uint8_t  g_rep_cnt         = 0U;    /* 已采样次数 */
+static uint8_t  g_rep_warm        = 0U;    /* 预热到端次数(消除齿轮间隙, 不计入) */
+static uint8_t  g_rep_dwell       = 0U;    /* 1=正在底端停留计时 */
+static uint8_t  g_rep_hold        = 0U;    /* 1=采样完成, 停止往复 */
+static uint32_t g_rep_tick        = 0U;    /* 停留计时 */
+#define REP_WARMUP_HITS  3U                /* 预热次数: 前3次到端点不停留不采样 */
 #endif
 #if ((SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_CENTER_SCAN != 0U))
 /* 停止点扫描：手动切档。上电停在第 1 档不动，碰一下 A0 进下一档，5 档循环。
@@ -1202,39 +1225,106 @@ int main(void)
 
       g_calib_tick = now;
 
-      /* Q3肘误差测试: 每步推进0.9°(~10µs,远超死区防粘滑); 向上40ms/步, 向下80ms/步,
-       * 到端点平滑反向, 其余三路锁中位。幅度90↔70全程≤90°, 不打齿。 */
-      if (++g_sweep_tick_div >= ((g_sweep_dir < 0) ? SERVO_SWEEP_TICK_DIV_DOWN : SERVO_SWEEP_TICK_DIV))
+      /* 往复：SWEEP_TARGET=1 仅 Q2 大臂(80↔100,方向标定); =0 三路 Q1/Q3/Q4。
+       * 每步 DEG_PER_TICK 度、按 TICK_DIV 分频推进，到各自端点自动反向，非活动关节锁中位。 */
+#if (SWEEP_TARGET == 1U)
+      const uint8_t active = 1U;   /* Q2 大臂 */
+#endif
+#if ((SWEEP_TARGET == 1U) && (SWEEP_Q2_SINGLE_EN != 0))
+      /* 单程定位模式：Q2 直接走到 SWEEP_Q2_SINGLE_DEG10/10 后静止, 其余三路锁中位。 */
+      for (i = 0U; i < SERVO_COUNT; i++)
+      {
+        (void)Servo_SetJointAngle(i, (i == active)
+                                     ? ((float)SWEEP_Q2_SINGLE_DEG10 / 10.0f)
+                                     : SERVO_HOME_DEG);
+      }
+      g_cur_joint = 0xFFU;
+#else
+      if (++g_sweep_tick_div >= SERVO_SWEEP_TICK_DIV)
       {
         g_sweep_tick_div = 0U;
-        g_sweep_cur_deg += (float)g_sweep_dir * SERVO_SWEEP_DEG_PER_TICK;
-        if (g_sweep_cur_deg <= SERVO_SWEEP_OUT_DEG)
+#if (SWEEP_TARGET == 1U)
+        /* Q2 重复定位精度自动采样：每回到 50° 底端停 2s 记一次倾角，满 10 次停止往复。 */
+        if (g_rep_hold != 0U)
         {
-          g_sweep_cur_deg = SERVO_SWEEP_OUT_DEG;
-          g_sweep_dir = +1;
+          /* 采样已完成：保持当前角度，不再推进 */
         }
-        else if (g_sweep_cur_deg >= SERVO_SWEEP_BACK_DEG)
+        else if (g_rep_dwell != 0U)
         {
-          g_sweep_cur_deg = SERVO_SWEEP_BACK_DEG;
-          g_sweep_dir = -1;
+          if ((now - g_rep_tick) >= 2000U)   /* 停稳 2s，倾角滤波已收敛 */
+          {
+            if (g_rep_cnt < 10U)
+            {
+              g_rep_meas[g_rep_cnt] = g_mpu_tilt_deg;
+              g_rep_cnt++;
+            }
+            g_rep_dwell = 0U;
+            if (g_rep_cnt >= 10U) g_rep_hold = 1U;
+          }
         }
+        else
+        {
+          g_sweep_cur[1] += (float)g_sweep_dir[1] * SERVO_SWEEP_DEG_PER_TICK;
+          if (g_sweep_cur[1] <= g_sweep_lo[1])
+          {
+            g_sweep_cur[1] = g_sweep_lo[1];
+            g_sweep_dir[1] = +1;      /* 到 50° 底端：准备向上 */
+            if (g_rep_warm < REP_WARMUP_HITS)
+            {
+              g_rep_warm++;           /* 预热: 前几次消除齿轮间隙, 不停留不采样 */
+            }
+            else
+            {
+              g_rep_dwell = 1U;       /* 开始底端停留计时 */
+              g_rep_tick  = now;
+            }
+          }
+          else if (g_sweep_cur[1] >= g_sweep_hi[1])
+          {
+            g_sweep_cur[1] = g_sweep_hi[1];
+            g_sweep_dir[1] = -1;
+          }
+        }
+#else
+        for (i = 0U; i < SERVO_COUNT; i++)
+        {
+#if (SWEEP_TARGET == 0U)
+          if (i == 1U) continue;       /* 三路模式: Q2 锁中位 */
+#endif
+          g_sweep_cur[i] += (float)g_sweep_dir[i] * SERVO_SWEEP_DEG_PER_TICK;
+          if (g_sweep_cur[i] <= g_sweep_lo[i])
+          {
+            g_sweep_cur[i] = g_sweep_lo[i];
+            g_sweep_dir[i] = +1;
+          }
+          else if (g_sweep_cur[i] >= g_sweep_hi[i])
+          {
+            g_sweep_cur[i] = g_sweep_hi[i];
+            g_sweep_dir[i] = -1;
+          }
+        }
+#endif
       }
-
-      /* 一阶低通: 阶梯目标 g_sweep_cur_deg 经滤波后成为连续斜坡 g_sweep_filt_deg,
-       * 每拍只逼近 30%, 舵机连续跟随而非"跳到位后静止", 消除上下运动卡顿。 */
-      g_sweep_filt_deg += SERVO_SWEEP_LPF_ALPHA * (g_sweep_cur_deg - g_sweep_filt_deg);
 
       for (i = 0U; i < SERVO_COUNT; i++)
       {
-        (void)Servo_SetJointAngle(i, (i == 2U) ? g_sweep_filt_deg : SERVO_HOME_DEG);
+#if (SWEEP_TARGET == 1U)
+        (void)Servo_SetJointAngle(i, (i == active) ? g_sweep_cur[i] : SERVO_HOME_DEG);
+#elif (SWEEP_TARGET == 0U)
+        (void)Servo_SetJointAngle(i, (i == 1U) ? SERVO_HOME_DEG : g_sweep_cur[i]);
+#else
+        (void)Servo_SetJointAngle(i, g_sweep_cur[i]);   /* 四路全动 */
+#endif
       }
 
-      g_cur_joint = 2U;
-      if ((g_sweep_print_div++ % 25U) == 0U)
+      g_cur_joint = 0xFFU;
+      if ((g_sweep_print_div++ % 50U) == 0U)
       {
-        printf("[SWEEP] Q3 elbow -> %d deg (0.1deg), dir=%d\r\n",
-               (int)(g_sweep_cur_deg * 10.0f), (int)g_sweep_dir);
+        printf("[SWEEP] Q1=%d Q2=%d Q3=%d Q4=%d (0.1deg)\r\n",
+               (int)(g_sweep_cur[0] * 10.0f), (int)(g_sweep_cur[1] * 10.0f),
+               (int)(g_sweep_cur[2] * 10.0f), (int)(g_sweep_cur[3] * 10.0f));
       }
+#endif
     }
 #elif (SERVO_CENTER_SCAN != 0U)
     /* ---------- 3a-scan. 中位停止点扫描：手动切档，绝不自动跳 ----------
