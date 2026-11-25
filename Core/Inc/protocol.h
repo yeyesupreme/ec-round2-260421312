@@ -32,6 +32,7 @@ extern "C" {
 #define PROTO_STS_MOVING       0x08U   /* bit3: 正在运动 */
 #define PROTO_STS_I2C_FAIL     0x10U   /* bit4: I2C 传感器失效 */
 #define PROTO_STS_CMD_TIMEOUT  0x20U   /* bit5: 指令超时 */
+#define PROTO_STS_LIMIT        0x40U   /* bit6: 软限位钳位（T3：目标越界被钳位后置位，清故障后清除） */
 
 /** @brief CRC8: poly 0x07, init 0x00, 不反射, 输出不异或 */
 uint8_t Proto_CRC8(const uint8_t *buf, uint32_t len);

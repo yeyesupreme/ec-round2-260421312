@@ -119,6 +119,12 @@ typedef struct
 /* 往复目标选择：0=三路(Q1/Q3/Q4, Q2锁中位); 1=仅Q2大臂(标定采样); 2=四路全动(整机演示) */
 #define SWEEP_TARGET  2U
 
+/* T3 越界钳位验证模式：1 = 上电回零后，Q1 底座轮流下发越界目标（超上限 / 超下限），
+ *     其余三路锁中位；每次钳位后的目标角、脉宽、status 字节写入 RAM，供 SWD 读取。
+ *     验证判据：①被钳位到限位值 ②status bit6 置位 ③脉宽不越出 500~2500µs。
+ *     验证完成后改回 0U，恢复四路往复演示。 */
+#define T3_CLAMP_TEST_MODE     0U
+
 /* 三路独立往复端点（关节角,°）：到端点自动反向，Q2大臂始终锁中位 */
 #define SWEEP_Q1_LO  20.0f    /* Q1 底座: 最左 */
 #define SWEEP_Q1_HI 150.0f    /* Q1 底座: 最右 */
@@ -227,6 +233,7 @@ static uint32_t g_traj_tick  = 0U;   /* T2：上一次 200Hz 插补拍时刻 */
 static Traj_Move_t g_traj_move = {0}; /* T2：当前四轴联动插补状态 */
 static uint8_t  g_homed      = 0U;   /* 1 = 上电回零已完成，可以开始后续动作 */
 static uint8_t  g_limit_hit  = 0U;   /* 1 = 本拍有目标角被软限位钳位过 */
+static volatile uint8_t g_limit_latch = 0U;  /* 1 = 曾发生越界钳位（锁存，供 T3 status bit6 与 SWD 读取） */
 static uint32_t g_led_tick   = 0U;   /* T0 蓝灯 1 Hz 翻转时刻 */
 
 #if (SERVO_CALIB_MODE != 0U)
@@ -305,6 +312,15 @@ static uint32_t g_calib_prep_tick = 0U;    /* 零偏前置计时 */
 static uint8_t  g_manual_hold     = 0U;    /* 1=上位机接管, Q3保持0x20指定角, 不自动sweep */
 static float    g_last_target_deg[SERVO_COUNT] =
   { SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG };
+
+/* ---------- T3 越界钳位验证留痕（volatile: 只写不读也要保留，供 SWD 读出） ---------- */
+#if (T3_CLAMP_TEST_MODE != 0U)
+static uint8_t  g_t3_phase      = 0U;    /* 0=已下发超上限目标 1=已下发超下限目标 */
+static uint32_t g_t3_phase_tick = 0U;    /* 相位切换计时 */
+static volatile float    g_t3_deg[2]    = {0.0f, 0.0f};  /* 钳位后的目标角 */
+static volatile uint16_t g_t3_pulse[2]  = {0U, 0U};      /* 钳位后的脉宽（应落在 500~2500） */
+static volatile uint8_t  g_t3_status[2] = {0U, 0U};      /* 对应 status 字节（应含 bit6=0x40） */
+#endif
 #if (SERVO_CALIB_MODE != 0U)
 /* ---------- T5a 通信运行状态 ---------- */
 static uint32_t g_proto_report_tick = 0U;   /* 状态上报节拍 */
@@ -523,7 +539,11 @@ static uint8_t Servo_SetJointAngle(uint8_t idx, float deg)
   g_last_target_deg[idx] = deg;   /* T4/T5a：记录钳位后的实际目标角 */
   Servo_SetPulse(s, Servo_AngleToPulse(s, deg));
 
-  if (clamped != 0U) g_limit_hit = 1U;
+  if (clamped != 0U)
+  {
+    g_limit_hit   = 1U;
+    g_limit_latch = 1U;   /* 锁存：T3 判据"越界被钳位且状态位置位"依据此位 */
+  }
 
   return clamped;
 }
@@ -696,6 +716,25 @@ static float Servo_PulseToAngle(uint8_t idx)
   return deg;
 }
 
+/** @brief 组装 status 字节（任务书 bit 定义；T3 越界钳位为 bit6） */
+static uint8_t Proto_StatusByte(uint32_t now)
+{
+  uint8_t status = g_mpu_status;               /* 已含 bit2 故障 / bit4 I2C 失效 */
+  uint8_t i;
+
+  if (g_proto_estop != 0U) status |= PROTO_STS_FAULT;
+  if ((g_proto_last_rx != 0U) && ((now - g_proto_last_rx) > PROTO_RX_TIMEOUT_MS))
+    status |= PROTO_STS_CMD_TIMEOUT;
+  for (i = 0U; i < SERVO_COUNT; i++)
+  {
+    if (g_servos[i].pulse_now != g_servos[i].pulse_target) { status |= PROTO_STS_MOVING; break; }
+  }
+  if (g_homed == 0U) status |= PROTO_STS_HOMING;
+  if (g_limit_latch != 0U) status |= PROTO_STS_LIMIT;   /* T3：越界钳位位置位 */
+  /* bit0=0 手动模式（当前标定固件为手动） */
+  return status;
+}
+
 /** @brief 20Hz 状态帧上报（USB CDC），status 按任务书 bit 定义组装 */
 static void T5_ReportTask(uint32_t now)
 {
@@ -718,16 +757,7 @@ static void T5_ReportTask(uint32_t now)
   }
   pitch = (int16_t)(g_mpu_tilt_deg * 10.0f + (g_mpu_tilt_deg >= 0.0f ? 0.5f : -0.5f));
 
-  status = g_mpu_status;                       /* 已含 bit2 故障 / bit4 I2C 失效 */
-  if (g_proto_estop != 0U) status |= PROTO_STS_FAULT;
-  if ((g_proto_last_rx != 0U) && ((now - g_proto_last_rx) > PROTO_RX_TIMEOUT_MS))
-    status |= PROTO_STS_CMD_TIMEOUT;
-  for (i = 0U; i < SERVO_COUNT; i++)
-  {
-    if (g_servos[i].pulse_now != g_servos[i].pulse_target) { status |= PROTO_STS_MOVING; break; }
-  }
-  if (g_homed == 0U) status |= PROTO_STS_HOMING;
-  /* bit0=0 手动模式（当前标定固件为手动） */
+  status = Proto_StatusByte(now);
 
   len = Proto_BuildStatus(frame, q_act, q_tgt, pitch, status);
   (void)CDC_Transmit_FS(frame, (uint16_t)len);   /* 忙则丢弃本拍，下一拍再发 */
@@ -755,6 +785,7 @@ static void Proto_OnMode(uint8_t mode)
   {
     g_proto_estop = 0U;
     g_limit_hit   = 0U;
+    g_limit_latch = 0U;   /* 清故障同时清除越界告警位 */
   }
   else if (mode == 0U)                         /* 0 = 手动：保持 0x20 下发的角度 */
   {
@@ -1214,6 +1245,37 @@ int main(void)
 #if (SERVO_CALIB_MODE != 0U)
 #if (SERVO_HOLD_CENTER_MODE != 0U)
 #if (SERVO_SWEEP_MODE != 0U)
+#if (T3_CLAMP_TEST_MODE != 0U)
+    /* ---------- 3a-t3. T3 越界钳位验证 ----------
+     * Q1 底座每 3 s 切换一次越界目标：相位0 下发 +999°（应钳到 limit_max=180°），
+     * 相位1 下发 -999°（应钳到 limit_min=0°）；其余三路锁中位不动。
+     * 每次钳位后的目标角 / 脉宽 / status 写入 RAM，SWD 直接读，不依赖串口。
+     * 判据：目标角=限位值、脉宽在 500~2500µs、status bit6(0x40) 置位。 */
+    else if ((now - g_calib_tick) >= SERVO_TICK_MS)
+    {
+      uint8_t i;
+
+      g_calib_tick = now;
+
+      if ((now - g_t3_phase_tick) >= 3000U)
+      {
+        g_t3_phase_tick = now;
+        g_t3_phase = (uint8_t)((g_t3_phase + 1U) & 1U);
+      }
+
+      for (i = 0U; i < SERVO_COUNT; i++)
+      {
+        (void)Servo_SetJointAngle(i, (i == 0U)
+                                     ? ((g_t3_phase == 0U) ? 999.0f : -999.0f)
+                                     : SERVO_HOME_DEG);
+      }
+
+      g_t3_deg[g_t3_phase]    = g_last_target_deg[0];
+      g_t3_pulse[g_t3_phase]  = g_servos[0].pulse_target;
+      g_t3_status[g_t3_phase] = Proto_StatusByte(now);
+      g_cur_joint = 0xFFU;
+    }
+#endif
     /* ---------- 3a-sweep. Q4 往复摆动：中位 ↔ 张开端，循环 ----------
      * 每 2.5 s 切换到另一端，其余三路始终锁中位。转出方向取张开(角度减小)，
      * 幅度到 5° 留余量，绝不往夹紧端(>90°)走，避免打齿。 */
