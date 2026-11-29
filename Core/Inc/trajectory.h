@@ -51,6 +51,16 @@ uint8_t Traj_Step(Traj_Move_t *mv, uint16_t *out);
 uint8_t Traj_IsBusy(const Traj_Move_t *mv);
 
 /**
+  * @brief 取当前归一化进度 s（规划层，未经 µs 量化）
+  * @retval s ∈ [0,1]；未启动或参数非法时返回 0
+  * @note  四轴共用同一个 s，所以"起止时刻"在规划层严格相同（差值 0）。
+  *        实测脉宽按 1µs 取整，小行程轴在加速段前几拍的真实增量不足 0.5µs，
+  *        会被取整淹没、看上去"晚出发几十毫秒"——那是分辨率假象。
+  *        判据核对时用本函数与脉宽日志互相印证，答辩可讲清这一层。
+  */
+float Traj_Progress(const Traj_Move_t *mv);
+
+/**
   * @brief 梯形剖面的归一化位置 s(u)，u∈[0,1]，返回∈[0,1]
   * @param u      归一化时间
   * @param ra     加速段占全程比例（0<ra<=0.5）

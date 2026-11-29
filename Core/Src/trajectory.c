@@ -119,3 +119,15 @@ uint8_t Traj_IsBusy(const Traj_Move_t *mv)
 {
   return (mv != 0 && mv->active != 0U) ? 1U : 0U;
 }
+
+float Traj_Progress(const Traj_Move_t *mv)
+{
+  float u, ra;
+
+  if (mv == 0) return 0.0f;
+  if (mv->total_ticks == 0U) return 0.0f;
+
+  u  = (float)mv->elapsed_ticks / (float)mv->total_ticks;
+  ra = (float)mv->accel_ticks / (float)mv->total_ticks;
+  return Traj_Trapezoid(u, ra);
+}

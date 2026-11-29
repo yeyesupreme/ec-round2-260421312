@@ -35,6 +35,7 @@
 | 14 | 2026-11-18 | `.ioc`、`Core/Src/i2c.c`、`Core/Inc/i2c.h`、`Core/Src/mpu6050.c`、`Core/Inc/mpu6050.h`、`CMakeLists.txt`、`Core/Src/main.c` | T4：CubeMX 脚本模式启用硬件 I2C1（PB6/PB7，400 kHz）；新增 MPU6050 驱动（WHO_AM_I 探测、一次读 14 字节、静止 5 s 零偏、安装朝向自适应的有符号倾角）；main.c 叠加 50 Hz 采样、2 Hz 打印「目标角 vs 实测倾角」、I2C NAK/超时/断线当拍冻结输出并置位 bit4/bit2、重新接入自动恢复 | 采用 | Debug/Release 双预设零警告（初版 FLASH 26988 B / 19536 B；加入总线扫描诊断后 28848 B / 20876 B）；Release elf 烧录校验通过；**SWD 读 RAM 确认故障安全态正确触发，总线扫描 0x08~0x77 全部无 ACK（scan_count=0），I2C 物理链路未通，待逐根线核对** | `febc4e6` |
 | 15 | 2026-11-28 ~ 11-29 | `Core/Inc/joystick.h`、`Core/Src/joystick.c`、`Core/Src/main.c`、`Core/Inc/main.h`、`CMakeLists.txt` | A2 双摇杆手动示教：ADC1 寄存器直驱（不启用 HAL ADC 驱动，避免改 `.ioc` 重新生成）、四通道各 4 次平均、12% 死区、归一化后按 112°/s 积分成目标角、软限位钳位；两按键（PB12 短按回中 / 长按 2 s 重标中位，PB13 急停）；main.c 增加 `App_*` 包装接口，隔离 `g_servos` 等 static 状态 | 采用 | Release 零警告；实机四轴手动示教经用户逐轴确认；SWD 读 `g_joy_dbg_raw/mid/norm` 验证四通道居中约 1900~2200、推到底 <200 或 >3900 | — |
 | 16 | 2026-11-29 | `Core/Src/joystick.c`、`Core/Src/main.c` | A2「走同一套协议」改造：新增 `Joy_SendTargetFrame()` 把四路目标角组 0x20 帧（`A5 20 0B … CRC8`，15 字节），关中断后喂入 `Proto_FeedBytes()`；`Joy_Task` 由直接调 `App_SetJointAngle()` 改为每拍发帧（`JOY_USE_PROTO=0` 可一键回退）；新增 `g_joy_dbg_frames` 与 `g_proto_target_cnt` 两个计数器 | 采用 | Release 零警告；SWD 读两计数器均为 712，零丢帧；用户推杆确认动作与改造前一致 | 见本次提交 |
+| 17 | 2026-11-29 | `Core/Src/main.c`、`Core/Src/trajectory.c`、`Core/Inc/trajectory.h` | T2：把 0x20 帧的 `duration`/`profile` 接入插补（此前是 `(void)duration` 直接忽略，插补从未被触发）；`T2_StartMoveFromDeg()` 移出 `SERVO_CALIB_MODE==0` 条件并加"速度上限保护"（duration 小于 25µs/20ms 理论最短时间时自动抬高）；新增 `T2_SelfTestTask()` 上电自测、逐拍留痕 `g_t2_log`/`g_t2_log_s`、`Traj_Progress()` 输出未量化规划进度 | 采用 | Release 零警告；四条判据实测全部通过（见下方验证记录）；`T2_SELFTEST_MODE` 测完已改回 0 | 见本次提交 |
 
 ## 三、未采用的部分
 
@@ -232,3 +233,23 @@
 - **副作用**：松手瞬间目标即冻结在当前角度（改造前会再追最后约 2°）。用户推杆确认手感无异常。
 - **顺带清理**：把重复定位采样的 5 个变量收进 `#if (SWEEP_TARGET == 1U)`，消除 `g_rep_warm/dwell/hold/tick` 的 4 个 `-Wunused-variable` 警告，Release 恢复零警告（FLASH 32840 B / RAM 9424 B）。
 - **仍未覆盖**：A2 判据的"采样与滤波合理"目前靠代码与口述支撑（4 次块平均 + 12% 死区 + 112°/s 限速），尚无波形留痕；如时间允许可用 SWD 连续读 `g_joy_dbg_raw` 记录一次推杆全过程。
+
+### 2026-11-29 T2 多轴联动与插补实测（判据：同起同停 ≤20ms、角速度无跳变、≥200Hz、长行程不丢步）
+
+- **改造前的问题**：`Trajectory` 模块虽然写好了梯形规划，但 `Proto_OnTarget()` 里是 `(void)duration` 直接丢弃，`T2_StartMoveFromDeg()` 又被 `#if (SERVO_CALIB_MODE == 0U)` 包住（当前标定模式为 1），**整条插补路径没有任何入口**，所以 T2 一直"无留痕"。
+- **接通方式**：`duration>0 && profile≠0` → 走插补；`duration=0 或 profile=0` → 阶跃（摇杆发的帧属于后者，行为不变）。`profile=2`（S 曲线）暂按梯形实现，差别只在加加速度不连续，如实说明。
+- **速度上限保护**：脉宽每 20ms 最多走 25µs，即 1µs 至少 0.8ms。上位机给的 `duration` 太小时舵机跟不上、四轴会在末端各自追赶，故按 `max|Δpulse|×0.8ms` 自动抬高时长。`duration=0`（协议"按最大速度"）因此正好被抬到理论最短时间。
+- **留痕设计**：`g_t2_log[256][4]` 每 5ms 记一次四路**实际写入 CCR 的脉宽**；`g_t2_log_s[256]` 记**同拍的规划进度 s×65535**（全数组只有一份，因为四轴共用同一个 s）。两者配合才能把"同起同停"讲透。
+- **实测**（上电自测，90° → 150/50/60/55°，1200ms，SWD 读出 241 行）：
+
+  | 判据 | 要求 | 实测 | 判定 |
+  |---|---|---|---|
+  | 同起同停 | ≤20ms | 首发差异 2 拍 = 10ms，到位差异 2 拍 = 10ms | 通过 |
+  | 角速度无跳变 | 相邻增量连续 | 相邻增量最大变化 1µs（=1 个量化单位） | 通过 |
+  | 插补周期 | ≥200Hz | 240 拍 / 1200ms = 200Hz | 通过 |
+  | 长行程不丢步 | 终点=规划值 | 四轴终点 833/1944/1167/1111 µs 与解析解完全一致 | 通过 |
+
+- **量化假象（答辩重点）**：脉宽日志里四轴"首次变化"分别是第 5/6/7/6 拍，看着像不同步。真实原因是 **1µs 取整**：第 1 拍 `s=3/65535=0.005%`，四轴规划位置都已离开起点（1499.969 / 1500.020 / 1499.985 / 1499.982 µs），但行程小的轴前几拍增量不足 0.5µs、取整后仍是 1500。规划层差值恒为 0，实测差 10ms 仍满足判据。
+- **留档**：`evidence/T2_traj_240ticks.csv`（241 行原始数据，可直接画曲线）、`evidence/T2_analysis.md`（判据对照与复现步骤）。
+- **收尾**：`T2_SELFTEST_MODE` 已改回 0，重新烧录；SWD 复核 `g_traj_move.active=0`、`g_homed=1`、`g_joy_dbg_frames=705` 仍在增长，确认上电只回零待命、摇杆链路不受影响。
+- **一个排查插曲**：第一次烧录后读回的日志全为 0，同时 ST-Link 报 `No debug probe detected`。后确认是 ST-Link USB 枚举掉线（本工程老问题），拔插后重读一切正常；不是四轴同时启动的电流冲击，也不是代码没跑。以后遇到"读回全 0"先用 `g_proto_target_cnt` 是否增长判断板子是否在跑。

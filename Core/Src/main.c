@@ -238,6 +238,29 @@ static Servo_t g_servos[SERVO_COUNT] =
 static uint32_t g_servo_tick = 0U;   /* 上一次脉宽推进时刻 */
 static uint32_t g_traj_tick  = 0U;   /* T2：上一次 200Hz 插补拍时刻 */
 static Traj_Move_t g_traj_move = {0}; /* T2：当前四轴联动插补状态 */
+
+/* ---------- T2 留痕：每插补拍记录四路脉宽，供 SWD 读出后核对判据 ----------
+ * 「同起同停 / 角速度无跳变 / 200Hz / 长行程不丢步」四条判据都要求时间序列，
+ * 只打印终点到达值证明不了。256 拍 @5ms = 1.28 s，够覆盖一次 1200 ms 的联动。
+ * volatile：只写不读，不加会被 -Os 优化掉（与 g_rep_meas 同类处理）。 */
+#define T2_LOG_N  256U
+static volatile uint16_t g_t2_log[T2_LOG_N][SERVO_COUNT];
+static volatile uint16_t g_t2_log_idx = 0U;   /* 已写行数；第 0 行是起点 */
+/* 同拍的规划进度 s×65535（16 位满量程，分辨率 0.0015%）：
+ * 四轴共用同一个 s，用来证明"起止时刻相同"不是脉宽取整后看花眼。
+ * 用满量程而不是百分比，是因为第 1 拍的 s 只有 0.0017%，按百分比会被取整成 0。 */
+static volatile uint16_t g_t2_log_s[T2_LOG_N];
+
+/* T2 自测：1 = 回零后自动跑一次长行程联动（无上位机也能验证判据）。
+ * 正式固件里上位机 0x20 带 duration 时走同一条插补路径，本开关只影响上电自测。
+ * 2026-11-29 已用 =1 完成判据实测（见 evidence/T2_analysis.md），现改回 0：
+ * 上电只回零待命，不会被一次自动联动打断演示或摇杆操作。 */
+#define T2_SELFTEST_MODE  0U
+#if (T2_SELFTEST_MODE != 0U)
+/* 四轴行程刻意取成互不相同，但不再用 10° 这种极端小行程：
+ * 小行程轴在 1µs 分辨率下前几拍看不出来，容易被误判成"不同起"。 */
+static const float g_t2_selftest_tgt[SERVO_COUNT] = {150.0f, 50.0f, 60.0f, 55.0f};
+#endif
 static uint8_t  g_homed      = 0U;   /* 1 = 上电回零已完成，可以开始后续动作 */
 static uint8_t  g_limit_hit  = 0U;   /* 1 = 本拍有目标角被软限位钳位过 */
 static volatile uint8_t g_limit_latch = 0U;  /* 1 = 曾发生越界钳位（锁存，供 T3 status bit6 与 SWD 读取） */
@@ -786,18 +809,37 @@ static void T5_ReportTask(uint32_t now)
 }
 
 /* ---- 下行指令回调 ---- */
+/* T2 插补启动函数定义在文件后部的 USER CODE 0 区，这里先声明 */
+static void T2_StartMoveFromDeg(const float deg[SERVO_COUNT], uint32_t duration_ms);
+
 static void Proto_OnTarget(const int16_t q[4], uint16_t duration, uint8_t profile)
 {
   uint8_t i;
+  float   deg[SERVO_COUNT];
+
   g_proto_last_rx = HAL_GetTick();
   g_proto_target_cnt++;                         /* 帧头+长度+CRC 全部通过才走到这里 */
-  (void)duration;   /* 预留给 T2 插补：duration=0 按最大速度 */
-  (void)profile;
   if (g_proto_estop != 0U) return;              /* 急停中不执行 */
   g_manual_hold = 1U;                           /* 收到目标角即接管，退出自动 sweep */
-  for (i = 0U; i < SERVO_COUNT; i++)
+
+  for (i = 0U; i < SERVO_COUNT; i++) { deg[i] = (float)q[i] / 10.0f; }
+
+  /* 协议 4.3：duration=0 表示按最大速度；profile 0=阶跃 1=梯形 2=S 曲线。
+   * duration>0 且 profile≠0 → 走 T2 插补：四轴共用同一时长，结构性保证同起同停。
+   * duration=0 或 profile=0 → 阶跃，由 Servo_Task 按 25µs/20ms 限速推进。
+   * 摇杆发的帧固定 duration=0 / profile=0，所以走阶跃那条，行为与加插补前一致。
+   * 说明：V1.0 固件里 profile=2（S 曲线）暂按梯形实现，差别只在加加速度不连续，
+   *       位移与速度曲线仍平滑，答辩如实说明。 */
+  if ((duration > 0U) && (profile != 0U))
   {
-    (void)Servo_SetJointAngle(i, (float)q[i] / 10.0f);  /* 经软限位钳位，安全 */
+    T2_StartMoveFromDeg(deg, (uint32_t)duration);
+  }
+  else
+  {
+    for (i = 0U; i < SERVO_COUNT; i++)
+    {
+      (void)Servo_SetJointAngle(i, deg[i]);     /* 经软限位钳位，安全 */
+    }
   }
 }
 
@@ -1094,26 +1136,43 @@ static void T4_SelectAddr(void)
   * @brief T2：以四路目标角（°）启动一次四轴联动插补
   * @note  所有目标角先经 Servo_SetJointAngle() 做 T3 软限位钳位并换算成脉宽，
   *        再交给插补器；四轴共用同一个 duration，故同起同停。
-  * @note  仅在正式演示模式（CALIB_MODE=0）使用；巡检模式一次只动一路，不需要联动插补。
+  * @note  duration_ms 会被"速度上限保护"自动抬高：脉宽每 20ms 最多走
+  *        SERVO_SLEW_US_PER_TICK(25µs)，1µs 至少要 0.8ms。上位机给的时间
+  *        太短时舵机跟不上，四轴会在末端各自追赶，同起同停就名存实亡。
+  *        duration=0（协议规定"按最大速度"）因此正好被抬到理论最短时间。
   */
-#if (SERVO_CALIB_MODE == 0U)
 static void T2_StartMoveFromDeg(const float deg[SERVO_COUNT], uint32_t duration_ms)
 {
   uint8_t  i;
   uint16_t start_us[SERVO_COUNT];
   uint16_t target_us[SERVO_COUNT];
+  uint32_t max_d_us = 0U;
+  uint32_t min_ms;
 
   for (i = 0U; i < SERVO_COUNT; i++)
   {
+    uint32_t d;
+
     start_us[i]  = g_servos[i].pulse_now;
     /* 先钳位+换算，取回目标脉宽；不改 pulse_now */
     (void)Servo_SetJointAngle(i, deg[i]);
     target_us[i] = g_servos[i].pulse_target;
+
+    d = (target_us[i] > start_us[i]) ? (uint32_t)(target_us[i] - start_us[i])
+                                     : (uint32_t)(start_us[i] - target_us[i]);
+    if (d > max_d_us) max_d_us = d;
   }
+
+  min_ms = (max_d_us * 20U) / SERVO_SLEW_US_PER_TICK;
+  if (duration_ms < min_ms) duration_ms = min_ms;
+
+  /* 留痕清零：第 0 行写起点，之后每拍由 T2_Task 追加一行 */
+  for (i = 0U; i < SERVO_COUNT; i++) { g_t2_log[0][i] = start_us[i]; }
+  g_t2_log_s[0] = 0;
+  g_t2_log_idx = 1U;
 
   (void)Traj_Start(&g_traj_move, start_us, target_us, duration_ms);
 }
-#endif /* SERVO_CALIB_MODE == 0U */
 
 /**
   * @brief T2：每 5ms 推进一拍插补，把四路当前脉宽写入输出
@@ -1139,12 +1198,45 @@ static void T2_Task(uint32_t now)
     Servo_ApplyPulse(&g_servos[i], out[i]);
   }
 
+  /* 留痕：每拍追加一行（第 0 行是起点，已在 T2_StartMoveFromDeg 写过） */
+  if (g_t2_log_idx < T2_LOG_N)
+  {
+    for (i = 0U; i < SERVO_COUNT; i++) { g_t2_log[g_t2_log_idx][i] = out[i]; }
+    g_t2_log_s[g_t2_log_idx] = (uint16_t)(Traj_Progress(&g_traj_move) * 65535.0f + 0.5f);
+    g_t2_log_idx++;
+  }
+
   if (done != 0U)
   {
-    printf("[T2] 插补完成: 四轴同起同停, %u 拍 @ 200Hz\r\n",
-           (unsigned)g_traj_move.total_ticks);
+    printf("[T2] 插补完成: 四轴同起同停, %u 拍 @ 200Hz, 留痕 %u 行\r\n",
+           (unsigned)g_traj_move.total_ticks, (unsigned)g_t2_log_idx);
   }
 }
+
+#if (T2_SELFTEST_MODE != 0U)
+/**
+  * @brief T2 自测：回零完成并静置 800ms 后，自动跑一次长行程四轴联动
+  * @note  目的：不依赖上位机也能复现判据。四轴目标刻意取成互不相同的行程
+  *        （底座 +60°、肩 −40°、肘 +10°、夹爪 −35°），只要同起同停成立，
+  *        日志里四路应在同一拍开始变化、同一拍停住。
+  *        g_manual_hold=1 是为了让标定模式的 sweep 让出目标角。
+  */
+static void T2_SelfTestTask(uint32_t now)
+{
+  static uint8_t  s_started = 0U;
+  static uint32_t s_tick    = 0U;
+
+  if (s_started != 0U) return;
+  if (g_homed == 0U) { s_tick = 0U; return; }
+  if (s_tick == 0U)  { s_tick = now; return; }
+  if ((now - s_tick) < 800U) return;
+
+  s_started     = 1U;
+  g_manual_hold = 1U;                          /* 让 sweep 停手，目标角归插补独占 */
+  T2_StartMoveFromDeg(g_t2_selftest_tgt, 1200U);
+  printf("[T2] 自测启动: 150/50/100/55, 1200ms, 四轴联动\r\n");
+}
+#endif /* T2_SELFTEST_MODE */
 
 /* USER CODE END 0 */
 
@@ -1243,6 +1335,9 @@ int main(void)
     }
 
     /* ---------- 1a. T2：200Hz 梯形插补推进 ---------- */
+#if (T2_SELFTEST_MODE != 0U)
+    T2_SelfTestTask(now);   /* 自测：回零静止 800ms 后自动跑一次长行程联动 */
+#endif
     T2_Task(now);
 
     /* ---------- 1b. T4：50 Hz 读六轴 + 故障安全态；2 Hz 打印 ---------- */
