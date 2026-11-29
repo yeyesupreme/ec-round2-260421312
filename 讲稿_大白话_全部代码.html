@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>机械臂固件大白话讲稿</title>
+<style>
+  :root {
+    --ink: #1a1a1a;
+    --sub: #5f5e5a;
+    --line: #ddd9cf;
+    --paper: #ffffff;
+    --tint: #f7f5ef;
+    --accent: #185fa5;
+    --accent-soft: #e6f1fb;
+    --warm: #faeeda;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 48px 24px 80px;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    font-size: 16px;
+    line-height: 1.85;
+  }
+  .wrap { max-width: 780px; margin: 0 auto; }
+  h1 { font-size: 28px; font-weight: 600; margin: 0 0 8px; letter-spacing: .5px; }
+  .lede { color: var(--sub); font-size: 15px; margin: 0 0 6px; }
+  .meta { color: var(--sub); font-size: 13px; margin: 0 0 32px; }
+  h2 {
+    font-size: 20px; font-weight: 600;
+    margin: 44px 0 14px; padding-bottom: 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  h2 .num {
+    display: inline-block; width: 26px; height: 26px; line-height: 26px;
+    text-align: center; border-radius: 50%; margin-right: 10px;
+    background: var(--accent); color: #fff; font-size: 14px; font-weight: 500;
+  }
+  h3 { font-size: 16px; font-weight: 600; margin: 22px 0 6px; }
+  p { margin: 10px 0; }
+  ul, ol { margin: 10px 0; padding-left: 22px; }
+  li { margin: 6px 0; }
+  strong { font-weight: 600; }
+  code {
+    font-family: "Consolas", "SF Mono", monospace;
+    background: var(--tint); padding: 1px 5px; border-radius: 4px;
+    font-size: 14px;
+  }
+  .key {
+    margin: 18px 0; padding: 14px 18px;
+    background: var(--accent-soft);
+    border-left: 3px solid var(--accent);
+    border-radius: 0 6px 6px 0;
+    font-size: 15px;
+  }
+  .key b { color: var(--accent); }
+  .tip {
+    margin: 18px 0; padding: 12px 16px;
+    background: var(--warm); border-radius: 6px; font-size: 14px; color: #5a3d0b;
+  }
+  .note {
+    margin: 14px 0 0; padding: 10px 14px;
+    border: 1px dashed var(--line); border-radius: 6px;
+    color: #a8a49a; font-size: 13px; min-height: 54px;
+  }
+  figure { margin: 22px 0; }
+  figcaption { color: var(--sub); font-size: 13px; text-align: center; margin-top: 6px; }
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 15px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: var(--tint); font-weight: 600; }
+  .toc {
+    background: var(--tint); border-radius: 8px; padding: 18px 24px; margin-bottom: 12px;
+    font-size: 15px;
+  }
+  .toc ol { margin: 6px 0 0; padding-left: 20px; }
+  .toc a { color: var(--ink); text-decoration: none; }
+  .toc a:hover { color: var(--accent); }
+  .steps { counter-reset: s; list-style: none; padding-left: 0; }
+  .steps li { counter-increment: s; padding-left: 34px; position: relative; margin: 12px 0; }
+  .steps li::before {
+    content: counter(s); position: absolute; left: 0; top: 2px;
+    width: 22px; height: 22px; line-height: 22px; text-align: center;
+    border-radius: 50%; background: var(--tint); border: 1px solid var(--line);
+    font-size: 12px; color: var(--sub);
+  }
+  @media print {
+    body { padding: 0; font-size: 12pt; line-height: 1.7; }
+    .wrap { max-width: 100%; }
+    h2 { page-break-after: avoid; margin-top: 26px; }
+    figure, table, .key, .tip { page-break-inside: avoid; }
+    .note { display: none; }
+    .toc { page-break-after: always; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>机械臂固件 · 大白话讲稿</h1>
+<p class="lede">工程 <code>ec-round2-260421312</code>　全部自写代码的通俗讲解，用于答辩前复习与自述练习。</p>
+<p class="meta">整理日期：2026-11-29　·　配套证据：<code>evidence/</code> 目录　·　细节版：<code>CODE_GUIDE.md</code></p>
+
+<div class="toc">
+<strong>目录</strong>
+<ol>
+  <li><a href="#c1">舵机怎么听话：亮多久就是多少度</a></li>
+  <li><a href="#c2">四个舵机为什么不写四份程序</a></li>
+  <li><a href="#c3">程序怎么同时干五件事</a></li>
+  <li><a href="#c4">上电为什么不甩、为什么撞不坏</a></li>
+  <li><a href="#c5">电脑怎么跟板子说话</a></li>
+  <li><a href="#c6">板子怎么回话</a></li>
+  <li><a href="#c7">四个关节怎么一起出发、一起停</a></li>
+  <li><a href="#c8">歪了多少是怎么测出来的</a></li>
+  <li><a href="#c9">摇杆是怎么用的</a></li>
+  <li><a href="#c10">答辩十问，大白话答案</a></li>
+  <li><a href="#c11">自述练习：画一遍就够了</a></li>
+</ol>
+</div>
+
+<h2 id="c1"><span class="num">1</span>舵机怎么听话：亮多久就是多少度</h2>
+
+<p>你以为程序是“告诉它去 90 度”，其实是“让它这次<strong>亮 1.5 毫秒</strong>”。</p>
+
+<p>舵机里面没有“角度”这个概念，它只有一个比较器：看这一小段高电平持续了多久，就转到对应的位置。所以控制舵机，本质是控制“通电时间的长短”。</p>
+
+<figure>
+<svg viewBox="0 0 680 205" width="100%" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>脉宽长短对应舵机角度</title>
+<text x="40" y="66" font-size="13" fill="#5f5e5a" dominant-baseline="central">0.5 毫秒</text>
+<rect x="160" y="54" width="80" height="24" rx="4" fill="#85B7EB" stroke="#185FA5" stroke-width="0.5"/>
+<text x="252" y="66" font-size="13" fill="#5f5e5a" dominant-baseline="central">→ 转到最左</text>
+<text x="40" y="118" font-size="13" fill="#5f5e5a" dominant-baseline="central">1.5 毫秒</text>
+<rect x="160" y="106" width="240" height="24" rx="4" fill="#85B7EB" stroke="#185FA5" stroke-width="0.5"/>
+<text x="412" y="118" font-size="13" fill="#5f5e5a" dominant-baseline="central">→ 正好中间</text>
+<text x="40" y="170" font-size="13" fill="#5f5e5a" dominant-baseline="central">2.5 毫秒</text>
+<rect x="160" y="158" width="400" height="24" rx="4" fill="#85B7EB" stroke="#185FA5" stroke-width="0.5"/>
+<text x="572" y="170" font-size="13" fill="#5f5e5a" dominant-baseline="central">→ 最右</text>
+<text x="340" y="194" font-size="12" fill="#888780" text-anchor="middle" dominant-baseline="central">每隔 20 毫秒重复一次，蓝色就是通电的那一小段</text>
+</svg>
+<figcaption>三种脉宽对应三个位置，中间是等比例的关系</figcaption>
+</figure>
+
+<p>程序里那个 <code>1500</code> 就是“亮 1.5 毫秒”。为什么数字写 1500 就能当微秒用？因为定时器被调成了“数一个数正好一微秒”，数到 1500 就关灯，省得每次换算。</p>
+
+<p>而且必须<strong>每 20 毫秒说一次</strong>。它不像步进电机那样记住位置，你不说，它就松劲。</p>
+
+<div class="key"><b>一句话记住：</b>角度是装出来的，实际动作是“亮多久”。0.5 到 2.5 毫秒，对应最左到最右。</div>
+<div class="note">我的批注：</div>
+
+<h2 id="c2"><span class="num">2</span>四个舵机为什么不写四份程序</h2>
+
+<p>给四个舵机各建一张<strong>档案卡</strong>，卡上写四件事：插在哪个口、正转还是反转、能转到哪、零位偏了多少。</p>
+
+<p>然后程序里一个循环转四圈，四张卡用同一套办法处理。代码里看不见“Q1 专用的一段”和“Q2 专用的一段”，因为四路共用同一段。</p>
+
+<p>好处很实在：</p>
+<ul>
+  <li>Q2 方向反了，改卡上一个 <code>-1</code> 就行，不用满工程找代码；</li>
+  <li>限位要改，改一个数，四路都跟着对；</li>
+  <li>以后想加第五个关节，就是加一张卡、改一个数字。</li>
+</ul>
+
+<div class="key"><b>一句话记住：</b>四张档案卡 + 一套通用程序。差异写在卡上，不写在代码里。</div>
+<div class="note">我的批注：</div>
+
+<h2 id="c3"><span class="num">3</span>程序怎么同时干五件事</h2>
+
+<p>它<strong>不睡觉、不排队等</strong>。它一圈一圈地转，每转一圈抬一次头看表：</p>
+<ul>
+  <li>到 20 毫秒了吗？到了就给舵机挪一步；</li>
+  <li>到 5 毫秒了吗？到了就算一下插补；</li>
+  <li>到 50 毫秒了吗？到了就给电脑报个平安。</li>
+</ul>
+<p>没到就跳过，继续看下一件事。</p>
+
+<figure>
+<svg viewBox="0 0 680 216" width="100%" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>主循环节拍时间轴</title>
+<text x="120" y="24" font-size="12" fill="#5f5e5a" dominant-baseline="central">0</text>
+<text x="220" y="24" font-size="12" fill="#5f5e5a" text-anchor="middle" dominant-baseline="central">20 ms</text>
+<text x="320" y="24" font-size="12" fill="#5f5e5a" text-anchor="middle" dominant-baseline="central">40</text>
+<text x="420" y="24" font-size="12" fill="#5f5e5a" text-anchor="middle" dominant-baseline="central">60</text>
+<text x="520" y="24" font-size="12" fill="#5f5e5a" text-anchor="middle" dominant-baseline="central">80</text>
+<text x="620" y="24" font-size="12" fill="#5f5e5a" text-anchor="end" dominant-baseline="central">100 ms</text>
+<path d="M120 38L620 38" fill="none" stroke="#d3d1c7" stroke-width="0.5"/>
+<text x="40" y="58" font-size="12" fill="#5f5e5a" dominant-baseline="central">插补 5ms</text>
+<path d="M120 58L620 58" fill="none" stroke="#e8e5dc" stroke-width="0.5"/>
+<g fill="#378ADD">
+<circle cx="120" cy="58" r="2.5"/><circle cx="145" cy="58" r="2.5"/><circle cx="170" cy="58" r="2.5"/><circle cx="195" cy="58" r="2.5"/><circle cx="220" cy="58" r="2.5"/><circle cx="245" cy="58" r="2.5"/><circle cx="270" cy="58" r="2.5"/><circle cx="295" cy="58" r="2.5"/><circle cx="320" cy="58" r="2.5"/><circle cx="345" cy="58" r="2.5"/><circle cx="370" cy="58" r="2.5"/><circle cx="395" cy="58" r="2.5"/><circle cx="420" cy="58" r="2.5"/><circle cx="445" cy="58" r="2.5"/><circle cx="470" cy="58" r="2.5"/><circle cx="495" cy="58" r="2.5"/><circle cx="520" cy="58" r="2.5"/><circle cx="545" cy="58" r="2.5"/><circle cx="570" cy="58" r="2.5"/><circle cx="595" cy="58" r="2.5"/>
+</g>
+<text x="40" y="92" font-size="12" fill="#5f5e5a" dominant-baseline="central">舵机 20ms</text>
+<path d="M120 92L620 92" fill="none" stroke="#e8e5dc" stroke-width="0.5"/>
+<g fill="#1D9E75"><circle cx="120" cy="92" r="3.5"/><circle cx="220" cy="92" r="3.5"/><circle cx="320" cy="92" r="3.5"/><circle cx="420" cy="92" r="3.5"/><circle cx="520" cy="92" r="3.5"/></g>
+<text x="40" y="126" font-size="12" fill="#5f5e5a" dominant-baseline="central">传感器 20ms</text>
+<path d="M120 126L620 126" fill="none" stroke="#e8e5dc" stroke-width="0.5"/>
+<g fill="#1D9E75"><circle cx="120" cy="126" r="3.5"/><circle cx="220" cy="126" r="3.5"/><circle cx="320" cy="126" r="3.5"/><circle cx="420" cy="126" r="3.5"/><circle cx="520" cy="126" r="3.5"/></g>
+<text x="40" y="160" font-size="12" fill="#5f5e5a" dominant-baseline="central">摇杆 20ms</text>
+<path d="M120 160L620 160" fill="none" stroke="#e8e5dc" stroke-width="0.5"/>
+<g fill="#1D9E75"><circle cx="120" cy="160" r="3.5"/><circle cx="220" cy="160" r="3.5"/><circle cx="320" cy="160" r="3.5"/><circle cx="420" cy="160" r="3.5"/><circle cx="520" cy="160" r="3.5"/></g>
+<text x="40" y="194" font-size="12" fill="#5f5e5a" dominant-baseline="central">上报 50ms</text>
+<path d="M120 194L620 194" fill="none" stroke="#e8e5dc" stroke-width="0.5"/>
+<g fill="#BA7517"><circle cx="120" cy="194" r="3.5"/><circle cx="370" cy="194" r="3.5"/><circle cx="620" cy="194" r="3.5"/></g>
+</svg>
+<figcaption>五件事各按自己的节奏被“叫”一次，谁也不等谁</figcaption>
+</figure>
+
+<p>像一个厨师看五口锅：不是守着第一口锅等它开，而是不停地挨个掀盖看一眼，谁该翻就翻谁。所以五件事<strong>谁也不耽误谁</strong>。</p>
+
+<p>要是用“睡 20 毫秒”的写法，那 20 毫秒里他啥也看不见，别的锅全糊了。这也是答辩必答的一点：插补要求 5 毫秒一次，一睡就错过。</p>
+
+<div class="key"><b>一句话记住：</b>不是定时器叫它干活，是它自己老看表。看完就走，不停留。</div>
+<div class="note">我的批注：</div>
+
+<h2 id="c4"><span class="num">4</span>上电为什么不甩、为什么撞不坏</h2>
+
+<h3>第一步：先站稳，再通电</h3>
+<p>程序上电第一件事是“告诉四个舵机：你们在中间待着”，然后才让它们通电。顺序反了，上电那一瞬间它会猛地甩到某个角，容易打齿。</p>
+
+<h3>第二步：慢慢走过去</h3>
+<p>每 20 毫秒只挪一点点（25 微秒），不是一步蹦到目标。像上车是抬腿上去，不是跳上去。</p>
+<p>慢还有个额外好处：四个一起动也不会瞬间把电源拉垮。你之前遇到的“抽动”，一部分原因就是同时启动的电流冲击。</p>
+
+<h3>第三步：门口两道栏杆</h3>
+<ul>
+  <li>一道按<strong>角度</strong>拦：机械上能转到哪（比如大臂只给 0 到 120 度）；</li>
+  <li>一道按<strong>通电时间</strong>拦：舵机电气极限 0.5 到 2.5 毫秒。</li>
+</ul>
+<p>这是两件不同的事，所以拦两次。只拦一个，另一个方向还是会撞。</p>
+
+<h3>急了怎么办：急停</h3>
+<p><strong>不是断电。</strong>断电手臂会因为自重砸下来。急停是“站在原地别动，但还抱着劲”。等危险解除，走“清除故障”才恢复。</p>
+
+<div class="key"><b>一句话记住：</b>先站中间再通电，一步一步走过去，两道栏杆拦着，急停是冻住不是松手。</div>
+<div class="note">我的批注：</div>
+
+<h2 id="c5"><span class="num">5</span>电脑怎么跟板子说话</h2>
+
+<p>一根线只能传“通”和“断”，也就是 0 和 1。它没法喊一声“底座转 90 度”。所以两边事先约好一张<strong>单子</strong>：第一个字节写什么、第二个写什么、一共几个、最后怎么验。</p>
+
+<p>就像寄快递：收件人写这格、电话写那格，填错格就送错地方。这张单子就叫协议。</p>
+
+<figure>
+<svg viewBox="0 0 680 168" width="100%" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>目标帧字节排布</title>
+<rect x="50" y="40" width="100" height="56" rx="8" fill="#E6F1FB" stroke="#185FA5" stroke-width="0.5"/>
+<text x="100" y="60" font-size="14" fill="#0C447C" text-anchor="middle" dominant-baseline="central">A5</text>
+<text x="100" y="78" font-size="12" fill="#185FA5" text-anchor="middle" dominant-baseline="central">对暗号</text>
+<rect x="170" y="40" width="100" height="56" rx="8" fill="#E6F1FB" stroke="#185FA5" stroke-width="0.5"/>
+<text x="220" y="60" font-size="14" fill="#0C447C" text-anchor="middle" dominant-baseline="central">20</text>
+<text x="220" y="78" font-size="12" fill="#185FA5" text-anchor="middle" dominant-baseline="central">调角度</text>
+<rect x="290" y="40" width="100" height="56" rx="8" fill="#E6F1FB" stroke="#185FA5" stroke-width="0.5"/>
+<text x="340" y="60" font-size="14" fill="#0C447C" text-anchor="middle" dominant-baseline="central">0B</text>
+<text x="340" y="78" font-size="12" fill="#185FA5" text-anchor="middle" dominant-baseline="central">后面 11 个</text>
+<rect x="410" y="40" width="140" height="56" rx="8" fill="#FAEEDA" stroke="#854F0B" stroke-width="0.5"/>
+<text x="480" y="60" font-size="14" fill="#412402" text-anchor="middle" dominant-baseline="central">四个角度 + 时长</text>
+<text x="480" y="78" font-size="12" fill="#854F0B" text-anchor="middle" dominant-baseline="central">11 个字节</text>
+<rect x="570" y="40" width="60" height="56" rx="8" fill="#E1F5EE" stroke="#0F6E56" stroke-width="0.5"/>
+<text x="600" y="60" font-size="14" fill="#04342C" text-anchor="middle" dominant-baseline="central">验算</text>
+<text x="600" y="78" font-size="12" fill="#0F6E56" text-anchor="middle" dominant-baseline="central">1 个字节</text>
+<path d="M50 112L44 112L44 126L550 126L550 112" fill="none" stroke="#888780" stroke-width="0.5"/>
+<text x="300" y="144" font-size="13" fill="#5f5e5a" text-anchor="middle" dominant-baseline="central">最后这个“验算”覆盖前面 14 个字节</text>
+</svg>
+<figcaption>一条指令 15 个字节，一个不多一个不少</figcaption>
+</figure>
+
+<p><strong>验算位是干吗的</strong>：把前面所有字节按一套规则算一遍，得到一个数。对方收到也自己算一遍，对不上就整条扔掉。像收快递点件数：说好 5 件，只来 4 件，直接拒收。</p>
+
+<p><strong>为什么板子发现错了不回一句“你发错了”</strong>：越回越乱。不理它，让电脑自己重发，反而干净。</p>
+
+<p><strong>还有一件事很重要</strong>：电脑可能发到一半断了、可能多发几个字节。所以板子收的时候不是“数够 15 个就解析”，而是先找暗号 <code>A5</code>，找到才认为“新的一句开始了”。这样就算前面错位，下一句也能重新接上，最多丢一句，不会越错越乱。</p>
+
+<div class="key"><b>一句话记住：</b>按格子填单子，末尾加个验算位，对不上就整条扔掉，别回嘴。</div>
+<div class="note">我的批注：</div>
+
+<h2 id="c6"><span class="num">6</span>板子怎么回话</h2>
+
+<p>每 50 毫秒（一秒 20 次）报一次平安，内容是四件事：</p>
+<ol>
+  <li>四个关节<strong>现在实际在哪</strong>；</li>
+  <li>四个关节<strong>我打算去哪</strong>；</li>
+  <li>小臂<strong>歪了多少度</strong>；</li>
+  <li>一个字节的“小灯”，8 个灯代表 8 种状态。</li>
+</ol>
+
+<p>那 8 个灯分别是：在回零吗、在动吗、故障了吗、传感器断了吗、三秒没收到命令了吗……</p>
+
+<p><strong>为什么“现在在哪”和“要去哪”都要报</strong>：两个数不相等，就说明要么正在动，要么<strong>走不到</strong>。比如大臂被小臂的重量压住，指令说 70 度，实际只到 85 度，两个数就一直差着。这正是我们查重复定位精度时发现问题的线索。</p>
+
+<div class="tip">答辩可以补一句：状态是周期性的，万一这一拍发不出去（USB 忙），就直接丢掉，下一拍再发。绝不能在这儿等，一等就把控制节奏拖垮了。</div>
+
+<div class="key"><b>一句话记住：</b>每秒 20 次报平安：现在在哪、要去哪、歪多少、有没有毛病。</div>
+<div class="note">我的批注：</div>
+
+<h2 id="c7"><span class="num">7</span>四个关节怎么一起出发、一起停</h2>
+
+<p>关键的一句话：<strong>它们不看“我还剩几度”，只看“总进度百分之几”。</strong></p>
+
+<p>喊一声“进度 30%”，四个关节都走各自路程的 30%。路远的自然走得快，路近的走得慢，但<strong>出发是同一刻，到达也是同一刻</strong>。</p>
+
+<p>这不是靠一遍遍调参数对齐的，是数学上不可能不同步——因为四个人用的是同一个“进度”。</p>
+
+<h3>为什么要慢起慢停</h3>
+<p>突然启动会顿一下，电流也冲。像开车不是一脚油门到底，是先缓缓给油、中间稳住、快到再缓缓松。这就是“梯形”这个名字的来历（速度曲线像个梯形）。</p>
+
+<h3>一个容易踩的坑</h3>
+<p>最后一格脉宽的刻度只有 1 微秒，所以只看脉宽数据，会觉得“四个轴不是同时开始动的”。实际是前几拍每拍只走零点几微秒，取整后被吃掉了。所以我们另外记了一份“进度”，四个轴共用一份，这才是同步的真正证据。</p>
+
+<div class="key"><b>一句话记住：</b>不是各自算剩余路程，而是共用同一个“总进度”。出发和到达在数学上就是同一刻。</div>
+<div class="note">我的批注：</div>
+
+<h2 id="c8"><span class="num">8</span>歪了多少是怎么测出来的</h2>
+
+<p>传感器里面有个<strong>小铅锤</strong>，它永远指着“下”。</p>
+
+<ol class="steps">
+  <li>先记住：水平的时候，“下”在哪个方向。这一步叫<strong>校准</strong>。</li>
+  <li>以后每次量一下“现在的下”，和“记住的下”差多少度，就是歪了多少。</li>
+</ol>
+
+<h3>为什么非要在中间位置记</h3>
+<p>上电时手臂停在上次随便一个角度。这时候记，就等于把“歪着的”当成了“正的”。我们踩过这个坑，整体偏了 22 度。所以程序里会先让肘关节偏一下再回到中间、停一会儿，等它真的稳住了才开始记。</p>
+
+<h3>为什么不能只用一个方向算</h3>
+<p>模块是手贴在小臂上的，贴得不可能正。只用一面算，读数会缩水——实测只有 0.757 倍。三个方向一起算，就跟贴得正不正没关系了。</p>
+
+<h3>传感器拔了会怎样</h3>
+<p>程序每 20 毫秒读一次，每次最多等 10 毫秒。所以最坏 30 毫秒内就能发现“读不到了”，然后立刻停住动作、把故障灯点亮。任务书要求 1 秒内停止并上报，我们比要求快得多。</p>
+
+<div class="key"><b>一句话记住：</b>先记住“水平时下在哪”，以后每次和它比。必须三个方向一起算，只用一个会被贴歪坑。</div>
+<div class="note">我的批注：</div>
+
+<h2 id="c9"><span class="num">9</span>摇杆是怎么用的</h2>
+
+<p>摇杆里面就是个<strong>可调电阻</strong>，跟音量旋钮一个道理：推得越多，读出来的数字越大（0 到 4095）。</p>
+
+<h3>三件事</h3>
+<ul>
+  <li><strong>死区</strong>：手不推的时候，读数也会飘几十个数。所以左右 12% 以内一律当“没推”，不然机械臂自己抖。</li>
+  <li><strong>推杆给的是速度，不是角度</strong>：推一半，每秒转 56 度；推到底，每秒 112 度；松手就停。手感像开车，不像点按钮。</li>
+  <li><strong>它也得按单子发消息</strong>：就是第 5 章那张单子。这一点很关键——任务书要求控制盒“走同一套协议”，我们让摇杆也填单子，跟电脑发的一模一样，所以能证明它没走后门。</li>
+</ul>
+
+<h3>一个坑值得讲</h3>
+<p>最开始摇杆读数永远是 2048（正好中间），四路全废。原因是“采样时间”这个设置写错了地方——这颗芯片的采样时间分成两个寄存器管，通道 1 到 4 该写在第一个里，我们写进了第二个，等于没设。改对之后立刻满量程。</p>
+
+<div class="tip">答辩时讲这个坑很加分：它证明你不是照着教程抄一遍，而是真的会看手册、会用数据定位问题。</div>
+
+<div class="key"><b>一句话记住：</b>摇杆是音量旋钮，推多少给多少速度；中间留死区防抖；发消息也按同一张单子。</div>
+<div class="note">我的批注：</div>
+
+<h2 id="c10"><span class="num">10</span>答辩十问，大白话答案</h2>
+
+<table>
+<thead><tr><th style="width:34%">老师问</th><th>你就这么答</th></tr></thead>
+<tbody>
+<tr><td>舵机怎么控制的</td><td>每 20 毫秒给它一个脉冲，宽 0.5 到 2.5 毫秒，宽度决定角度</td></tr>
+<tr><td>为什么不用延时</td><td>一延时别的活全停，插补要求 5 毫秒一次，等不起</td></tr>
+<tr><td>四个关节怎么同步</td><td>四个共用一个“总进度”，进度一样，出发和到达自然一样</td></tr>
+<tr><td>怎么保证不撞坏</td><td>两道限位（角度和脉宽都拦）＋ 慢慢走 ＋ 上电先站中间</td></tr>
+<tr><td>急停为什么不直接断电</td><td>断电手臂会砸下来，急停是原地冻住但还有劲</td></tr>
+<tr><td>数据怎么证明</td><td>从芯片内存里直接读变量，还有导出的表格，不是靠嘴说</td></tr>
+<tr><td>出过什么错</td><td>摇杆读数一直是中间值：采样时间的设置写错了寄存器，改对就正常了</td></tr>
+<tr><td>传感器为什么不用一个轴</td><td>模块手贴的，肯定贴歪，一个轴读数会缩水，三个轴一起算才准</td></tr>
+<tr><td>参数在哪改</td><td>都在文件开头一段宏和一个四行表里，改一处四路生效</td></tr>
+<tr><td>加第五个关节要改多少</td><td>加一行表、改一个数字、协议多两个字节，别的不用动</td></tr>
+</tbody>
+</table>
+
+<div class="note">我的批注：</div>
+
+<h2 id="c11"><span class="num">11</span>自述练习：画一遍就够了</h2>
+
+<p>不用背。找一张纸，用自己的话画一遍这条线：</p>
+
+<div class="key" style="text-align:center; line-height:2.2;">
+电脑发一串数 → 板子拆开 → 变成四个角度 → 变成四个“亮多久” → 舵机转 → 每 50 毫秒回一句“我现在在哪”
+</div>
+
+<p>画得出来，答辩就能讲。画不出来的地方，就是还没懂的地方。</p>
+
+<h3>三个必须能脱口而出的句子</h3>
+<ol>
+  <li>“角度是靠脉宽宽度表达的，0.5 到 2.5 毫秒，每 20 毫秒重复一次。”</li>
+  <li>“四个关节共用一个进度，所以不可能不同步。”</li>
+  <li>“我所有结论都有数据：从内存读的变量，和导出到表格的原始数据。”</li>
+</ol>
+
+<h3>如果还有时间，再补这三句</h3>
+<ol>
+  <li>“限位是两道：一道按角度，一道按脉宽，因为这是两件不同的事。”</li>
+  <li>“慢起慢停不是为了让动作好看，是为了削电流峰值、避免塑料齿跳齿。”</li>
+  <li>“传感器必须在中位校准，否则基准记歪了，后面全偏。”</li>
+</ol>
+
+<div class="note">我的批注：</div>
+
+<p style="margin-top:46px; padding-top:16px; border-top:1px solid #ddd9cf; color:#a8a49a; font-size:13px;">
+本讲稿与仓库内的 <code>CODE_GUIDE.md</code>（逐段代码细节）配套使用：先看这份建立框架，再看那份补细节。
+打印时批注框会自动隐藏，适合直接做成纸质稿。
+</p>
+
+</div>
+</body>
+</html>
