@@ -173,10 +173,22 @@ typedef struct
   #define SERVO_LIMIT_MAX_DEG  110.0f
 #endif
 
-/* 板载蓝灯（PC13，灌电流接法，低电平点亮）：T1 阶段只熄灭，不再参与逻辑 */
+/* 板载蓝灯（PC13，灌电流接法，低电平点亮）：低电平亮、高电平灭 */
 #define LED_PORT            GPIOC
 #define LED_PIN             GPIO_PIN_13
-#define LED_OFF()           HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET)
+#define LED_ON()            HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_RESET)  /* 拉低 = 点亮 */
+#define LED_OFF()           HAL_GPIO_WritePin(LED_PORT, LED_PIN, GPIO_PIN_SET)    /* 拉高 = 熄灭 */
+
+/* ---------- T0 判据：LED 1 Hz 闪烁 + 按键翻转 LED ----------
+ * 上电默认 1 Hz 闪烁（半周期 500 ms）；每按一次 PA0 循环切换三种状态：
+ *   闪烁 → 常亮 → 常灭 → 闪烁 …
+ * 为什么不做成"按一下灭、再按一下亮"：闪烁状态下灯本来就一半亮一半灭，
+ * 单次翻转在视觉上看不出变化，评委按了会觉得按键没反应。
+ * 三态切换保证每次按下都有肉眼可辨的变化，且"常亮""常灭"覆盖了对"翻转"的两种理解。 */
+#define LED_MODE_BLINK      0U   /* 1 Hz 闪烁（上电默认，判据一） */
+#define LED_MODE_STEADY_ON  1U   /* 常亮（按键后） */
+#define LED_MODE_STEADY_OFF 2U   /* 常灭（再按一次） */
+#define LED_MODE_NUM        3U
 
 /* 当前接了几路舵机。TIM3 四通道全部启用：PA6/PA7/PB0/PB1 */
 #define SERVO_COUNT         4U
@@ -268,6 +280,11 @@ static uint8_t  g_homed      = 0U;   /* 1 = 上电回零已完成，可以开始
 static uint8_t  g_limit_hit  = 0U;   /* 1 = 本拍有目标角被软限位钳位过 */
 static volatile uint8_t g_limit_latch = 0U;  /* 1 = 曾发生越界钳位（锁存，供 T3 status bit6 与 SWD 读取） */
 static uint32_t g_led_tick   = 0U;   /* T0 蓝灯 1 Hz 翻转时刻 */
+/* T0 按键翻 LED：状态与消抖（与标定/扫描按键状态变量分开，互不干扰） */
+static uint8_t  g_led_mode    = LED_MODE_BLINK;   /* 当前 LED 显示模式 */
+static volatile uint8_t  g_led_key_cnt = 0U;      /* 按键累计按下次数（SWD 可读，作留痕） */
+static uint8_t  g_t0_key_state = 1U;   /* PA0 上次电平：内部上拉，平时为高 */
+static uint32_t g_t0_key_tick  = 0U;   /* 消抖计时 */
 
 #if (SERVO_CALIB_MODE != 0U)
 #if (SERVO_HOLD_CENTER_MODE == 0U)
@@ -468,6 +485,51 @@ static void Scan_KeyTask(uint32_t now)
 #endif
 
 /**
+  * @brief T0 板级自检：按键翻转 LED（任务书 T0 判据原文"按键能翻转 LED 状态"）
+  * @note  PA0 内部上拉，平时为高；按下接 GND 变低。20 ms 电平稳定消抖，
+  *        只在下降沿（真正按下那一刻）响应一次，长按不会连续切换。
+  *        处理方式是循环切换 闪烁 → 常亮 → 常灭 → 闪烁，每次按下都能立刻看出变化。
+  * @note  与 Scan_KeyTask / Calib_KeyTask 读同一个引脚，各自独立消抖：
+  *        标定/扫描模式下同一次按下既切档位、又切 LED，两者互不干扰。
+  */
+static void T0_KeyTask(uint32_t now)
+{
+  uint8_t lv = (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_0) == GPIO_PIN_SET) ? 1U : 0U;
+
+  if (lv != g_t0_key_state)
+  {
+    if ((now - g_t0_key_tick) >= 20U)   /* 电平稳定 20 ms 才算数，滤掉抖动 */
+    {
+      g_t0_key_state = lv;
+      g_t0_key_tick  = now;
+
+      if (lv == 0U)   /* 下降沿：按下那一刻 */
+      {
+        g_led_mode = (uint8_t)((g_led_mode + 1U) % LED_MODE_NUM);
+        g_led_key_cnt++;
+
+        /* 立即生效，不必等下一个 500 ms 节拍，按键响应手感干脆 */
+        if (g_led_mode == LED_MODE_BLINK)
+        {
+          LED_OFF();                       /* 从灭开始重新闪，不会先亮半拍 */
+          printf("[T0] 按键 %u 次：LED 恢复 1 Hz 闪烁\r\n", (unsigned)g_led_key_cnt);
+        }
+        else if (g_led_mode == LED_MODE_STEADY_ON)
+        {
+          LED_ON();
+          printf("[T0] 按键 %u 次：LED 常亮\r\n", (unsigned)g_led_key_cnt);
+        }
+        else
+        {
+          LED_OFF();
+          printf("[T0] 按键 %u 次：LED 常灭\r\n", (unsigned)g_led_key_cnt);
+        }
+      }
+    }
+  }
+}
+
+/**
   * @brief 读取并解释本次复位原因
   * @note  F1 系列上电时 POR 与 NRST 标志常同时置位，故先判 POR，
   *        否则上电会被误报为"按键复位"。读完后由调用者清除标志。
@@ -503,6 +565,8 @@ static void T0_PrintBanner(void)
   printf("PCLK2    : %lu Hz (APB2)\r\n", (unsigned long)pclk2);
   printf("复位原因 : %s\r\n", Reset_Cause_Str());
   printf("编译时间 : %s %s\r\n", __DATE__, __TIME__);
+  printf("板载 LED : PC13，上电 1 Hz 闪烁\r\n");
+  printf("按键     : PA0（上拉，短接 GND），每按一次切换 LED：闪烁→常亮→常灭\r\n");
 #if (SERVO_CALIB_MODE != 0U)
   printf("运行模式 : 安全巡检 CALIB_MODE=1, 限位 %d~%d deg\r\n",
          (int)SERVO_LIMIT_MIN_DEG, (int)SERVO_LIMIT_MAX_DEG);
@@ -1334,12 +1398,16 @@ int main(void)
 #elif ((SERVO_CALIB_MODE != 0U) && (SERVO_HOLD_CENTER_MODE == 0U))
     Calib_KeyTask(now);   /* 碰 A0-GND 切换当前标定关节（对齿模式下禁用） */
 #endif
+    T0_KeyTask(now);     /* T0：碰 A0-GND 翻转 LED（闪烁/常亮/常灭 循环） */
 
-    /* ---------- 0. T0 蓝灯 1 Hz 闪烁（半周期 500 ms，灌电流接法直接翻转） ---------- */
-    if ((now - g_led_tick) >= 500U)
+    /* ---------- 0. T0 蓝灯：默认 1 Hz 闪烁（半周期 500 ms），按键可切成常亮/常灭 ---------- */
+    if (g_led_mode == LED_MODE_BLINK)
     {
-      g_led_tick = now;
-      HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+      if ((now - g_led_tick) >= 500U)
+      {
+        g_led_tick = now;
+        HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+      }
     }
 
     /* ---------- 1. 每 20 ms 推进一次脉宽（限速，抑制过冲） ---------- */
