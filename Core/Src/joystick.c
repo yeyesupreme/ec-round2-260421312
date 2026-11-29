@@ -48,6 +48,7 @@
 #define JOY_TICK_MS         20U
 #define JOY_DT_S            ((float)JOY_TICK_MS / 1000.0f)
 #define JOY_ADC_TIMEOUT     20000U    /* 轮询 EOC 的循环上限，约 0.8ms @72MHz */
+#define JOY_BEAT_MS         500U      /* 静止时的 0x23 心跳间隔，远小于协议 3s 超时 */
 
 /* ===================== 协议环回开关（A2 判据「走同一套协议」） =====================
  * 1 = 摇杆把目标角打包成 0x20 帧，交给 Proto_FeedBytes() 走完整的
@@ -287,6 +288,39 @@ static void Joy_SendTargetFrame(const float deg[4])
 }
 #endif /* JOYSTICK_MODE >= 2 && JOY_USE_PROTO */
 
+#if ((JOYSTICK_MODE >= 2U) && (JOY_USE_PROTO != 0U))
+/**
+  * @brief 手不推杆时发一帧 0x23 心跳，代替 0x20 目标帧
+  * @note  为什么不能"静止时继续发 0x20"：目标角被设成"当前实际角"，等于每 20ms
+  *        把姿态钉在原地，会覆盖掉其他任何模块的指令——
+  *        ① T4 零偏前置要把小臂预偏到 82° 再回中，被它每拍拉回，卡死在校准中间；
+  *        ② 上位机用 0x20 让机械臂动，也只能走 1° 就被拉回。
+  *        协议第 5 节规定"3 秒未收到心跳"同样算链路异常，因此发心跳即可避免
+  *        status bit5 亮起，同时保留"最后动作者生效"的原设计。
+  */
+static void Joy_KeepAlive(uint32_t now)
+{
+  static uint32_t s_beat_tick = 0U;
+  static uint8_t  s_seq       = 0U;
+  uint8_t  f[5];
+  uint32_t primask;
+
+  if ((now - s_beat_tick) < JOY_BEAT_MS) return;
+  s_beat_tick = now;
+
+  f[0] = PROTO_SOF;
+  f[1] = PROTO_MSG_HEARTBEAT;
+  f[2] = 1U;
+  f[3] = s_seq++;               /* 序号自增，uint8 自然回绕 */
+  f[4] = Proto_CRC8(f, 4U);
+
+  primask = __get_PRIMASK();
+  __disable_irq();
+  Proto_FeedBytes(f, 5U);
+  __set_PRIMASK(primask);
+}
+#endif /* JOYSTICK_MODE >= 2 && JOY_USE_PROTO */
+
 /**
   * @brief 初始化：ADC + 记录启动时刻 + 停掉自动往复
   * @note  必须置 g_manual_hold=1，否则四路 sweep 会与摇杆争夺目标角
@@ -389,6 +423,8 @@ void Joy_Task(uint32_t now)
 
     if (App_IsEstop() == 0U)
     {
+      uint8_t pushed = 0U;   /* 本拍是否有轴真的在推 */
+
       for (i = 0U; i < 4U; i++)
       {
         float lo;
@@ -409,13 +445,13 @@ void Joy_Task(uint32_t now)
         if (s_deg[i] > hi) s_deg[i] = hi;
 
         g_joy_dbg_tgt[i] = (int16_t)(s_deg[i] * 10.0f);
+        pushed = 1U;
       }
 
 #if (JOY_USE_PROTO != 0U)
-      /* 四路一起打包成一帧下发。手不推也发：静止时帧里就是当前角度，
-       * 作用是刷新协议 3s 指令超时（否则 bit5 会亮），
-       * 与 PC 上位机 20Hz 连续下发完全一致。 */
-      Joy_SendTargetFrame(s_deg);
+      /* 推杆才发 0x20（写目标角）；静止改发心跳，不去覆盖别人的目标角 */
+      if (pushed != 0U) { Joy_SendTargetFrame(s_deg); }
+      else              { Joy_KeepAlive(now); }
 #else
       /* 旧行为：只给正在推的轴设目标，静止轴不碰 */
       for (i = 0U; i < 4U; i++)
