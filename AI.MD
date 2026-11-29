@@ -33,6 +33,8 @@
 | 13 | 2026-11-18 | `Core/Src/main.c` | 机械臂装配后改为「安全巡检模式」：新增 `SERVO_CALIB_MODE` 编译开关（1=巡检 / 0=正式演示）、巡检态软限位收窄到 75°~105°、每拍只给一路 80°/100° 目标（其余强制中位）、恢复 T0 蓝灯 1 Hz 闪烁；两种模式的专属变量用 `#if` 隔离以保持零警告 | 采用 | Debug/Release 双预设构建零警告（FLASH 17240 B / 12892 B，RAM 2304 B）；Release elf 烧录并校验通过；**机械臂实机动作与关节对应关系待本人观察确认** | `9cc3705` |
 
 | 14 | 2026-11-18 | `.ioc`、`Core/Src/i2c.c`、`Core/Inc/i2c.h`、`Core/Src/mpu6050.c`、`Core/Inc/mpu6050.h`、`CMakeLists.txt`、`Core/Src/main.c` | T4：CubeMX 脚本模式启用硬件 I2C1（PB6/PB7，400 kHz）；新增 MPU6050 驱动（WHO_AM_I 探测、一次读 14 字节、静止 5 s 零偏、安装朝向自适应的有符号倾角）；main.c 叠加 50 Hz 采样、2 Hz 打印「目标角 vs 实测倾角」、I2C NAK/超时/断线当拍冻结输出并置位 bit4/bit2、重新接入自动恢复 | 采用 | Debug/Release 双预设零警告（初版 FLASH 26988 B / 19536 B；加入总线扫描诊断后 28848 B / 20876 B）；Release elf 烧录校验通过；**SWD 读 RAM 确认故障安全态正确触发，总线扫描 0x08~0x77 全部无 ACK（scan_count=0），I2C 物理链路未通，待逐根线核对** | `febc4e6` |
+| 15 | 2026-11-28 ~ 11-29 | `Core/Inc/joystick.h`、`Core/Src/joystick.c`、`Core/Src/main.c`、`Core/Inc/main.h`、`CMakeLists.txt` | A2 双摇杆手动示教：ADC1 寄存器直驱（不启用 HAL ADC 驱动，避免改 `.ioc` 重新生成）、四通道各 4 次平均、12% 死区、归一化后按 112°/s 积分成目标角、软限位钳位；两按键（PB12 短按回中 / 长按 2 s 重标中位，PB13 急停）；main.c 增加 `App_*` 包装接口，隔离 `g_servos` 等 static 状态 | 采用 | Release 零警告；实机四轴手动示教经用户逐轴确认；SWD 读 `g_joy_dbg_raw/mid/norm` 验证四通道居中约 1900~2200、推到底 <200 或 >3900 | — |
+| 16 | 2026-11-29 | `Core/Src/joystick.c`、`Core/Src/main.c` | A2「走同一套协议」改造：新增 `Joy_SendTargetFrame()` 把四路目标角组 0x20 帧（`A5 20 0B … CRC8`，15 字节），关中断后喂入 `Proto_FeedBytes()`；`Joy_Task` 由直接调 `App_SetJointAngle()` 改为每拍发帧（`JOY_USE_PROTO=0` 可一键回退）；新增 `g_joy_dbg_frames` 与 `g_proto_target_cnt` 两个计数器 | 采用 | Release 零警告；SWD 读两计数器均为 712，零丢帧；用户推杆确认动作与改造前一致 | 见本次提交 |
 
 ## 三、未采用的部分
 
@@ -219,3 +221,14 @@
 - **未覆盖项**：T3 第三条判据「断电重启后零位复现偏差 ≤1°」尚未实测，需借助 MPU6050 倾角读数在断电前后各测同一指令姿态比对。
 - **工程状态**：验证固件与演示固件均已编译烧录；验证后已把 `T3_CLAMP_TEST_MODE` 改回 0，恢复四路往复演示（Q1 20~150 / Q2 50~120 / Q3 60~100 / Q4 55~115）。Debug/Release 双预设编译通过（Release FLASH 31100 B / RAM 9304 B）。
 - AI 辅助：状态位设计、验证模式与留痕变量实现、SWD 数据判读；全程未要求用户拔插或操作硬件。
+
+### 2026-11-29 A2 摇杆「走同一套协议」改造（判据：走同一协议、采样与滤波合理）
+
+- **背景**：任务书 3.2 节 A2 原文要求控制盒"用按键、摇杆、编码器或陀螺仪自制……通过串口或 HID 控制机械臂，**走同一套协议**"。改造前摇杆推杆后直接调 `App_SetJointAngle()`，动作正确但**不产生任何帧**，该判据没有可验证的证据；且协议 V1.0 只定义"下位机"与"上位机"两个角色，摇杆盒只能扮演上位机替身。
+- **做法**：四路目标角不再直接写舵机，而是组一帧 `A5 | 20 | 0B | q1..q4(各 2 字节小端) | duration=0 | profile=0 | CRC8`（共 15 字节）喂给 `Proto_FeedBytes()`。帧头同步、长度检查、CRC8 校验、载荷解析全部复用上位机那条链路，只是入口从 CDC 换成摇杆。`duration=0` 按最大速度、`profile=0` 阶跃——摇杆每拍只走约 2°，不需要插补。
+- **关中断的原因**：`Proto_FeedBytes()` 的接收状态机（`s_state`/`s_frame`/`s_payload`）是静态共享的，USB 中断里的 `CDC_Receive_FS()` 也会调用它。主循环喂帧到一半被 USB 中断打断，两边字节会交叉、帧被切乱。因此用 `__get_PRIMASK` 保存、`__disable_irq` 包住、`__set_PRIMASK` 恢复；整帧仅 15 字节，关中断约十几微秒。
+- **静止也发帧**：手不推摇杆时帧里填当前角度，作用是持续刷新协议层的 3 s 指令超时计时（否则 `status` bit5 会置位、上位机状态栏亮红），与真实上位机 20 Hz 连续下发一致。
+- **实测**：烧录后运行约 14 s，SWD 读 `g_joy_dbg_frames = 0x2C8 = 712`、`g_proto_target_cnt = 0x2C8 = 712`，**两数完全相等**，说明每一帧都通过帧头/长度/CRC 检查并被成功派发，零丢帧。
+- **副作用**：松手瞬间目标即冻结在当前角度（改造前会再追最后约 2°）。用户推杆确认手感无异常。
+- **顺带清理**：把重复定位采样的 5 个变量收进 `#if (SWEEP_TARGET == 1U)`，消除 `g_rep_warm/dwell/hold/tick` 的 4 个 `-Wunused-variable` 警告，Release 恢复零警告（FLASH 32840 B / RAM 9424 B）。
+- **仍未覆盖**：A2 判据的"采样与滤波合理"目前靠代码与口述支撑（4 次块平均 + 12% 死区 + 112°/s 限速），尚无波形留痕；如时间允许可用 SWD 连续读 `g_joy_dbg_raw` 记录一次推杆全过程。

@@ -49,6 +49,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/mpu6050.c
     Core/Src/trajectory.c
     Core/Src/protocol.c
+    Core/Src/joystick.c
 )
 
 # Add include paths

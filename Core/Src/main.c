@@ -28,6 +28,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>   /* T0 自检信息打印用；底层经 syscalls.c 的 _write 转到 __io_putchar */
+#include "joystick.h" /* 双摇杆手动示教（JOYSTICK_MODE 决定是否参与） */
 #include "mpu6050.h"    /* T4：I2C 姿态传感器驱动 */
 #include "trajectory.h" /* T2：多轴联动梯形插补器 */
 #include "protocol.h"   /* T5a：通信协议层 */
@@ -124,6 +125,12 @@ typedef struct
  *     验证判据：①被钳位到限位值 ②status bit6 置位 ③脉宽不越出 500~2500µs。
  *     验证完成后改回 0U，恢复四路往复演示。 */
 #define T3_CLAMP_TEST_MODE     0U
+
+/* T3 越界钳位在 status bit6 上报的开关。
+ * 协议 V1.0 第 4.2 节规定 bit6~bit7 保留、填 0，所以正式/验收固件必须为 0。
+ * 仅在复测 T3"越界被钳位且状态位置位"时临时改 1，测完改回 0，
+ * 否则上位机会按协议判为状态位非法。 */
+#define T3_LIMIT_BIT6_ENABLE   0U
 
 /* 三路独立往复端点（关节角,°）：到端点自动反向，Q2大臂始终锁中位 */
 #define SWEEP_Q1_LO  20.0f    /* Q1 底座: 最左 */
@@ -256,6 +263,7 @@ static float    g_sweep_cur[4]  = {90.0f, 90.0f, 90.0f, 90.0f};
 static int8_t   g_sweep_dir[4]  = {-1, -1, -1, -1};  /* -1=往下限, +1=往上限 */
 static uint8_t  g_sweep_tick_div  = 0U;    /* 分频计数 */
 static uint8_t  g_sweep_print_div = 0U;    /* 打印节流 */
+#if (SWEEP_TARGET == 1U)
 /* 重复定位精度自动采样（SWEEP_TARGET=1 时生效）：到底端停 2s 记一次倾角, 满 10 次停止 */
 static volatile float g_rep_meas[10] = {0};  /* volatile: 只写不读也要保留, 供 SWD 读出 */
 static uint8_t  g_rep_cnt         = 0U;    /* 已采样次数 */
@@ -264,6 +272,7 @@ static uint8_t  g_rep_dwell       = 0U;    /* 1=正在底端停留计时 */
 static uint8_t  g_rep_hold        = 0U;    /* 1=采样完成, 停止往复 */
 static uint32_t g_rep_tick        = 0U;    /* 停留计时 */
 #define REP_WARMUP_HITS  3U                /* 预热次数: 前3次到端点不停留不采样 */
+#endif /* SWEEP_TARGET == 1U */
 #endif
 #if ((SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_CENTER_SCAN != 0U))
 /* 停止点扫描：手动切档。上电停在第 1 档不动，碰一下 A0 进下一档，5 档循环。
@@ -312,6 +321,11 @@ static uint32_t g_calib_prep_tick = 0U;    /* 零偏前置计时 */
 static uint8_t  g_manual_hold     = 0U;    /* 1=上位机接管, Q3保持0x20指定角, 不自动sweep */
 static float    g_last_target_deg[SERVO_COUNT] =
   { SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG, SERVO_HOME_DEG };
+
+/* A2 协议环回留痕：摇杆发出的帧数（g_joy_dbg_frames，见 joystick.c）应当与
+ * 这里成功解析的帧数相等；不等说明有帧被帧头/长度/CRC 检查丢掉了。
+ * 答辩时用 SWD 读这两个地址，数字相等即证明"摇杆真的走了这套协议"。 */
+volatile uint32_t g_proto_target_cnt = 0U;
 
 /* ---------- T3 越界钳位验证留痕（volatile: 只写不读也要保留，供 SWD 读出） ---------- */
 #if (T3_CLAMP_TEST_MODE != 0U)
@@ -730,8 +744,16 @@ static uint8_t Proto_StatusByte(uint32_t now)
     if (g_servos[i].pulse_now != g_servos[i].pulse_target) { status |= PROTO_STS_MOVING; break; }
   }
   if (g_homed == 0U) status |= PROTO_STS_HOMING;
-  if (g_limit_latch != 0U) status |= PROTO_STS_LIMIT;   /* T3：越界钳位位置位 */
-  /* bit0=0 手动模式（当前标定固件为手动） */
+
+#if (T3_LIMIT_BIT6_ENABLE != 0U)
+  if (g_limit_latch != 0U) status |= PROTO_STS_LIMIT;   /* 仅 T3 复测固件置位 */
+#else
+  (void)g_limit_latch;   /* 协议规定 bit6 保留填 0，正式固件不读它 */
+#endif
+
+  /* bit0：0=手动 1=自动。g_manual_hold=0 时处于自动往复，如实上报 */
+  if (g_manual_hold == 0U) status |= PROTO_STS_MANUAL;
+
   return status;
 }
 
@@ -768,6 +790,7 @@ static void Proto_OnTarget(const int16_t q[4], uint16_t duration, uint8_t profil
 {
   uint8_t i;
   g_proto_last_rx = HAL_GetTick();
+  g_proto_target_cnt++;                         /* 帧头+长度+CRC 全部通过才走到这里 */
   (void)duration;   /* 预留给 T2 插补：duration=0 按最大速度 */
   (void)profile;
   if (g_proto_estop != 0U) return;              /* 急停中不执行 */
@@ -795,14 +818,12 @@ static void Proto_OnMode(uint8_t mode)
   {
     g_manual_hold = 0U;
   }
-  else if (mode == 2U)                         /* 2 = 就地重新校准：以当前姿态为零点 */
+  else if (mode == 2U)                         /* 2 = 回零（协议 4.4）：四路回到中位 90° */
   {
-    MPU6050_CalibReset(&g_mpu_calib);
-    g_calib_prep      = 2U;   /* 跳过预偏回中，直接采当前姿态 */
-    g_tilt_filt_init  = 0U;
-    g_mpu_tilt_deg    = 0.0f;
-    g_manual_hold     = 1U;   /* 保持当前姿态，不让 sweep 动 */
-    printf("[T4] 就地重新校准：以当前姿态为零点, 5 s 后生效\r\n");
+    g_manual_hold = 1U;   /* 回零期间退出自动往复，避免 sweep 抢目标角 */
+    g_homed       = 0U;   /* 重新进入回零态，状态帧 bit1 才会如实反映 */
+    Servo_HomeAll();      /* 只设目标，实际移动仍由 Servo_Task 限速完成 */
+    printf("[T5a] 0x21 mode=2 回零：四路正走向 %d deg\r\n", (int)SERVO_HOME_DEG);
   }
 }
 
@@ -810,15 +831,15 @@ static void Proto_OnEstop(uint8_t stop)
 {
   uint8_t i;
   g_proto_last_rx = HAL_GetTick();
-  if (stop != 0U)
+
+  /* 协议 4.5：1=急停；0 保留。解除急停只能走 0x21=3，不允许用 0x22 的 0 帧解除，
+   * 否则上位机误发一个 0 字节就能把急停放开，违反安全要求。 */
+  if (stop != 1U) return;
+
+  g_proto_estop = 1U;
+  for (i = 0U; i < SERVO_COUNT; i++)
   {
-    g_proto_estop = 1U;
-    for (i = 0U; i < SERVO_COUNT; i++)
-      g_servos[i].pulse_target = g_servos[i].pulse_now;  /* 冻结在当前姿态 */
-  }
-  else
-  {
-    g_proto_estop = 0U;
+    g_servos[i].pulse_target = g_servos[i].pulse_now;  /* 冻结在当前姿态 */
   }
 }
 
@@ -1184,6 +1205,9 @@ int main(void)
   g_mpu_tick       = g_servo_tick;
   g_mpu_print_tick = g_servo_tick;
   T4_Init();                  /* T4：探测 MPU6050 并启动 5 s 静止零偏校准 */
+#if (JOYSTICK_MODE != 0U)
+  Joy_Init();                 /* 双摇杆：ADC 初始化 + 关闭自动往复（档位见 joystick.h） */
+#endif
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -1226,6 +1250,11 @@ int main(void)
     T4_Print(now);
     /* ---------- 1c. T5a: 20Hz 状态帧上报（USB CDC） ---------- */
     T5_ReportTask(now);
+
+    /* ---------- 1d. 双摇杆手动示教（JOYSTICK_MODE：0=关 1=只读 2=驱动） ---------- */
+#if (JOYSTICK_MODE != 0U)
+    Joy_Task(now);
+#endif
 
     /* ---------- 2. T3 回零判定：四路都到位后才允许进入后续动作 ---------- */
     if (g_homed == 0U)
@@ -1528,6 +1557,55 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/* ===================== 摇杆模块的包装接口 ===================== */
+/* 目的：joystick.c 不直接碰 main.c 的 static 变量/函数，只经这些接口，
+ *       以后 CubeMX 重新生成 main.c 也不会破坏摇杆模块。 */
+
+void App_SetJointAngle(uint8_t idx, float deg)
+{
+  (void)Servo_SetJointAngle(idx, deg);   /* 内部自带软限位 + 脉宽双重钳位 + 急停拒绝 */
+}
+
+float App_GetJointAngle(uint8_t idx)
+{
+  return Servo_PulseToAngle(idx);        /* 由当前脉宽反算实际关节角，用于静止时同步 */
+}
+
+void App_GetLimit(uint8_t idx, float *lo, float *hi)
+{
+  if ((lo == 0) || (hi == 0) || (idx >= SERVO_COUNT)) return;
+
+  *lo = g_servos[idx].limit_min_deg;
+  *hi = g_servos[idx].limit_max_deg;
+}
+
+void App_HomeCenter(void)
+{
+  uint8_t i;
+
+  for (i = 0U; i < SERVO_COUNT; i++)
+  {
+    (void)Servo_SetJointAngle(i, SERVO_HOME_DEG);
+  }
+
+  g_manual_hold = 1U;   /* 回中后阻止 sweep 立刻把四路拉回往复轨迹 */
+}
+
+void App_ToggleEstop(void)
+{
+  g_proto_estop = (g_proto_estop != 0U) ? 0U : 1U;
+}
+
+uint8_t App_IsEstop(void)
+{
+  return g_proto_estop;
+}
+
+void App_SetManualHold(uint8_t on)
+{
+  g_manual_hold = (on != 0U) ? 1U : 0U;
+}
 
 /**
   * @brief printf 的最底层输出：逐字节写 USART1
