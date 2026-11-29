@@ -383,6 +383,11 @@ static float    g_last_target_deg[SERVO_COUNT] =
  * 答辩时用 SWD 读这两个地址，数字相等即证明"摇杆真的走了这套协议"。 */
 volatile uint32_t g_proto_target_cnt = 0U;
 
+/* 故障门控留痕：传感器失效期间收到、但被安全门控拒绝执行的目标帧数。
+ * 摇杆/上位机帧仍会被正常解析（g_proto_target_cnt 照常增长，零丢帧证据不受影响），
+ * 只是不改写舵机目标。SWD 读本计数器即可证明"故障时指令确实被拦住"。 */
+volatile uint32_t g_proto_fault_reject = 0U;
+
 /* ---------- T3 越界钳位验证留痕（volatile: 只写不读也要保留，供 SWD 读出） ---------- */
 #if (T3_CLAMP_TEST_MODE != 0U)
 static uint8_t  g_t3_phase      = 0U;    /* 0=已下发超上限目标 1=已下发超下限目标 */
@@ -900,6 +905,17 @@ static void Proto_OnTarget(const int16_t q[4], uint16_t duration, uint8_t profil
   g_proto_last_rx = HAL_GetTick();
   g_proto_target_cnt++;                         /* 帧头+长度+CRC 全部通过才走到这里 */
   if (g_proto_estop != 0U) return;              /* 急停中不执行 */
+
+  /* B 方案：传感器故障门控。摇杆和上位机都走这个回调，这里挡住就等于两条路一起挡。
+   * 位置刻意放在 g_proto_last_rx 之后：故障期间心跳/指令仍刷新超时计时，
+   * 上位机不会因为传感器断线又收到"指令超时"误报（bit5 不亮）。
+   * 只拒目标角，不停摇杆通信——传感器插回恢复后立即可控，符合"重新接入可恢复"。 */
+  if (g_mpu_fault != 0U)
+  {
+    g_proto_fault_reject++;
+    return;
+  }
+
   g_manual_hold = 1U;                           /* 收到目标角即接管，退出自动 sweep */
 
   for (i = 0U; i < SERVO_COUNT; i++) { deg[i] = (float)q[i] / 10.0f; }
