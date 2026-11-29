@@ -139,9 +139,12 @@ typedef struct
 #define SWEEP_Q3_HI 100.0f    /* Q3 小臂: 最高 */
 #define SWEEP_Q4_LO  55.0f    /* Q4 夹爪: 张开端 */
 #define SWEEP_Q4_HI 115.0f    /* Q4 夹爪: 闭合端(>90夹紧方向,注意打齿) */
-/* Q2 大臂往复端点：50°↔120° */
-#define SWEEP_Q2_LO  50.0f
-#define SWEEP_Q2_HI 120.0f
+/* Q2 大臂往复端点。
+ * 2026-11-29 复测：50°↔120°（幅度 70°）时末端实测极差 5.7°，但脉宽每次精确 1944µs、
+ * 零误差，说明不是控制问题而是小臂在该姿态接近水平、SG90 保持力矩不足被压下。
+ * 这里改用 70°↔110°（幅度 40°，两端都不在小臂最沉重的姿态）做对照测量。 */
+#define SWEEP_Q2_LO  70.0f
+#define SWEEP_Q2_HI 110.0f
 /* Q2 单程定位（SWEEP_TARGET=1 时生效）：
  * SWEEP_Q2_SINGLE_EN=1 时 Q2 直接走到 SWEEP_Q2_SINGLE_DEG10/10 度后静止(不往复)；
  * =0 时按 80↔100 往复。目标角单位 0.1°：0=0.0°, 500=50.0°, 1100=110.0°。 */
@@ -289,12 +292,25 @@ static uint8_t  g_sweep_print_div = 0U;    /* 打印节流 */
 #if (SWEEP_TARGET == 1U)
 /* 重复定位精度自动采样（SWEEP_TARGET=1 时生效）：到底端停 2s 记一次倾角, 满 10 次停止 */
 static volatile float g_rep_meas[10] = {0};  /* volatile: 只写不读也要保留, 供 SWD 读出 */
+static volatile uint32_t g_rep_ms[10] = {0}; /* 每次采样时刻(ms)，用于判断是温漂还是跳齿 */
+/* 采样瞬间 Q2 的实际/目标脉宽：用来区分"舵机收到指令但走不动(堵转)"与"指令没下发"。
+ * 2026-11-29 复测发现倾角对应的转角远小于规划的 40°，必须用脉宽判断到底卡在哪。 */
+static volatile uint16_t g_rep_pnow[10] = {0};
+static volatile uint16_t g_rep_ptgt[10] = {0};
 static uint8_t  g_rep_cnt         = 0U;    /* 已采样次数 */
 static uint8_t  g_rep_warm        = 0U;    /* 预热到端次数(消除齿轮间隙, 不计入) */
 static uint8_t  g_rep_dwell       = 0U;    /* 1=正在底端停留计时 */
 static uint8_t  g_rep_hold        = 0U;    /* 1=采样完成, 停止往复 */
 static uint32_t g_rep_tick        = 0U;    /* 停留计时 */
 #define REP_WARMUP_HITS  3U                /* 预热次数: 前3次到端点不停留不采样 */
+/* 底端停留时间：给倾角滤波收敛即可，不宜过长。
+ * 2026-11-25 用 2000ms 时极差 1.733°，且呈"前 7 次很稳、第 8 次跳一级台阶"，
+ * 怀疑是采样总时长过长引入的温漂。本次改 800ms 复测以区分温漂与齿轮跳齿。 */
+#define REP_DWELL_MS     1500U
+
+/* 重复定位测量时 Q3 小臂的锁定位（仅 SWEEP_TARGET=1 生效）。
+ * 90° 时小臂水平伸出、力臂最长，Q2 舵机顶不住；收拢到 60° 显著减载。 */
+#define SWEEP_LOCK_Q3_DEG  60.0f
 #endif /* SWEEP_TARGET == 1U */
 #endif
 #if ((SERVO_HOLD_CENTER_MODE != 0U) && (SERVO_CENTER_SCAN != 0U))
@@ -1437,11 +1453,14 @@ int main(void)
         }
         else if (g_rep_dwell != 0U)
         {
-          if ((now - g_rep_tick) >= 2000U)   /* 停稳 2s，倾角滤波已收敛 */
+          if ((now - g_rep_tick) >= REP_DWELL_MS)   /* 停稳 0.8s，倾角滤波已收敛 */
           {
             if (g_rep_cnt < 10U)
             {
               g_rep_meas[g_rep_cnt] = g_mpu_tilt_deg;
+              g_rep_ms[g_rep_cnt]   = now;   /* 记时刻，便于区分温漂与跳齿 */
+              g_rep_pnow[g_rep_cnt] = g_servos[1U].pulse_now;     /* Q2 实际脉宽 */
+              g_rep_ptgt[g_rep_cnt] = g_servos[1U].pulse_target;  /* Q2 目标脉宽 */
               g_rep_cnt++;
             }
             g_rep_dwell = 0U;
@@ -1495,7 +1514,11 @@ int main(void)
       for (i = 0U; i < SERVO_COUNT; i++)
       {
 #if (SWEEP_TARGET == 1U)
-        (void)Servo_SetJointAngle(i, (i == active) ? g_sweep_cur[i] : SERVO_HOME_DEG);
+        /* 非活动关节锁位：Q3 特意收拢到 60°，缩短力臂、给 Q2 减载。
+         * 锁 90° 时小臂水平伸出，Q2 被大扭矩压得走不到位
+         * （2026-11-29 实测：脉宽显示已到 1722µs，实际只走到约 85°，差 14°）。 */
+        (void)Servo_SetJointAngle(i, (i == active) ? g_sweep_cur[i]
+                                  : ((i == 2U) ? SWEEP_LOCK_Q3_DEG : SERVO_HOME_DEG));
 #elif (SWEEP_TARGET == 0U)
         (void)Servo_SetJointAngle(i, (i == 1U) ? SERVO_HOME_DEG : g_sweep_cur[i]);
 #else
