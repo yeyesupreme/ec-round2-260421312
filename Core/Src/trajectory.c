@@ -1,16 +1,7 @@
 /**
-  ******************************************************************************
   * @file    trajectory.c
-  * @brief   T2 多轴联动插补器（梯形速度规划）实现
-  * @note    设计要点（答辩可直接指认）：
-  *          1) 四轴共享同一个归一化进度 u = elapsed/total，
-  *             因此起止时刻结构上完全一致，差值 0ms（判据要求 <=20ms）；
-  *          2) 位置由 s(u) 解析式直接算出绝对值，不是逐拍累加增量，
-  *             所以不存在累积误差，长行程不丢步；
-  *          3) 梯形剖面起止速度为 0、中段匀速、衔接处一阶连续，
-  *             故相邻两拍角度增量不会跳变；
-  *          4) 插补周期 TRAJ_TICK_MS=5ms → 200Hz，满足判据。
-  ******************************************************************************
+  * @brief   四轴联动插补（梯形速度规划）
+  * 四轴共用一个进度；位置直接算绝对值，不逐拍累加，不会越走越偏。
   */
 #include "trajectory.h"
 
@@ -118,16 +109,4 @@ uint8_t Traj_Step(Traj_Move_t *mv, uint16_t *out)
 uint8_t Traj_IsBusy(const Traj_Move_t *mv)
 {
   return (mv != 0 && mv->active != 0U) ? 1U : 0U;
-}
-
-float Traj_Progress(const Traj_Move_t *mv)
-{
-  float u, ra;
-
-  if (mv == 0) return 0.0f;
-  if (mv->total_ticks == 0U) return 0.0f;
-
-  u  = (float)mv->elapsed_ticks / (float)mv->total_ticks;
-  ra = (float)mv->accel_ticks / (float)mv->total_ticks;
-  return Traj_Trapezoid(u, ra);
 }
