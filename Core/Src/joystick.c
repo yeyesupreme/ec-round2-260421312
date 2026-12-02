@@ -26,7 +26,7 @@
 #define JOY_DEADBAND        0.12f    /* 死区 12%，防手抖 */
 #define JOY_AVG             4U       /* 每通道平均 4 次 */
 #define JOY_BOOT_SILENT_MS  1000U    /* 上电先静默 1 秒记中位 */
-#define JOY_IDLE_AUTO_MS    5000U    /* 摇杆静止 5 秒：自动回到自动演示 */
+#define JOY_IDLE_AUTO_MS    10000U   /* 摇杆静止 10 秒：自动回到自动演示 */
 #define JOY_TICK_MS         20U
 #define JOY_DT_S            ((float)JOY_TICK_MS / 1000.0f)
 #define JOY_ADC_TIMEOUT     20000U   /* ADC 轮询上限，防卡死 */
