@@ -159,6 +159,12 @@ static void Joy_KeyTask(uint32_t now)
   }
   else
   {
+    if (s_both_pressed != 0U)
+    {
+      /* 刚松开：把目标角同步到当前实际角度，
+       * 避免按键时碰歪摇杆留下的偏差在下一拍立刻推动舵机 */
+      for (i = 0U; i < 4U; i++) { s_deg[i] = App_GetJointAngle(i); }
+    }
     s_both_pressed = 0U;         /* 松开任一键就复位 */
   }
 }
@@ -284,6 +290,15 @@ void Joy_Task(uint32_t now)
     }
 
     Joy_KeyTask(now);
+
+    /* 两键手势期间（切自动 / 重标中位）按按钮必然碰歪摇杆，
+     * 此时若照常发 0x20 帧，Proto_OnTarget 会把 g_manual_hold 立刻改回 1，
+     * 刚切好的自动模式当场被撤销——所以手势期间只发心跳，不发目标。 */
+    if (s_both_pressed != 0U)
+    {
+      Joy_KeepAlive(now);
+      return;
+    }
 
     if (App_IsEstop() == 0U)
     {
