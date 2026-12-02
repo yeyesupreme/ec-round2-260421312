@@ -29,7 +29,8 @@
 #define JOY_DEADBAND        0.12f    /* 死区 12%，防手抖 */
 #define JOY_AVG             4U       /* 每通道平均 4 次 */
 #define JOY_BOOT_SILENT_MS  1000U    /* 上电先静默 1 秒记中位 */
-#define JOY_BOTH_PRESS_MS   100U     /* 两个按键同时按住 100ms 才切自动，防误碰 */
+#define JOY_AUTO_PRESS_MS   100U     /* 双键按住 100ms：切自动演示 */
+#define JOY_RECAL_PRESS_MS  2000U    /* 双键按住 2 秒：重标中位 */
 #define JOY_TICK_MS         20U
 #define JOY_DT_S            ((float)JOY_TICK_MS / 1000.0f)
 #define JOY_ADC_TIMEOUT     20000U   /* ADC 轮询上限，防卡死 */
@@ -46,8 +47,9 @@ static uint16_t s_boot_min[4] = {4095U, 4095U, 4095U, 4095U};
 static uint16_t s_boot_max[4] = {0U, 0U, 0U, 0U};
 static uint8_t  s_axis_bad[4] = {0U, 0U, 0U, 0U};
 static uint8_t  s_boot_checked = 0U;
-static uint8_t  s_both_pressed = 0U;   /* 两键同按状态机：0松开 1计时中 2已切换 */
+static uint8_t  s_both_pressed = 0U;   /* 两键同按状态机：0松开 1计时 2已切自动 3已标中位 */
 static uint32_t s_both_tick    = 0U;   /* 两键同按的计时起点 */
+static uint16_t s_mid_snap[4]  = {2048U, 2048U, 2048U, 2048U};  /* 按下瞬间记的中位快照 */
 
 /* ADC1 初始化：时钟、引脚、采样时间、上电校准 */
 static void Joy_AdcInit(void)
@@ -126,25 +128,33 @@ static float Joy_Norm(int32_t raw, uint16_t mid)
   return 0.0f;
 }
 
-/* 两个摇杆按键同时按住 100ms：切回自动演示模式。
- * 单按任意一个键不起作用——原来的回中/重标中位/急停功能已全部取消。 */
+/* 两个摇杆按键同时按住：短按切自动，长按重标中位。单按任一键无反应。
+ * 按下瞬间先记一份摇杆位置快照，2 秒后才写回中位——避免按按钮时手碰歪摇杆标错。 */
 static void Joy_KeyTask(uint32_t now)
 {
   uint8_t a = (HAL_GPIO_ReadPin(JOY_SW_PORT, JOY_SW_A_PIN) == GPIO_PIN_RESET) ? 0U : 1U;
   uint8_t b = (HAL_GPIO_ReadPin(JOY_SW_PORT, JOY_SW_B_PIN) == GPIO_PIN_RESET) ? 0U : 1U;
+  uint8_t i;
 
   if ((a == 0U) && (b == 0U))
   {
-    /* 两键同时按住：计时，到 100ms 切一次自动（按住不放只切一次） */
     if (s_both_pressed == 0U)
     {
+      /* 刚按下：记时间 + 记中位快照（此时手还没碰歪摇杆） */
       s_both_pressed = 1U;
       s_both_tick = now;
+      for (i = 0U; i < 4U; i++) { s_mid_snap[i] = s_raw[i]; }
     }
-    else if ((s_both_pressed == 1U) && ((now - s_both_tick) >= JOY_BOTH_PRESS_MS))
+    else if ((s_both_pressed == 1U) && ((now - s_both_tick) >= JOY_AUTO_PRESS_MS))
     {
       App_SetManualHold(0U);     /* 0 = 恢复自动往复 */
-      s_both_pressed = 2U;       /* 2 = 本次已切过，等松开才复位 */
+      s_both_pressed = 2U;
+    }
+    else if ((s_both_pressed == 2U) && ((now - s_both_tick) >= JOY_RECAL_PRESS_MS))
+    {
+      /* 按住满 2 秒：把快照写回中位，重新归零 */
+      for (i = 0U; i < 4U; i++) { s_mid[i] = s_mid_snap[i]; }
+      s_both_pressed = 3U;
     }
   }
   else
