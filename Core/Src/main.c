@@ -78,8 +78,8 @@ typedef struct
 /* 四路往复的范围：到端点自动往回走 */
 #define SWEEP_Q1_LO  20.0f
 #define SWEEP_Q1_HI 150.0f
-#define SWEEP_Q2_LO  70.0f
-#define SWEEP_Q2_HI 110.0f
+#define SWEEP_Q2_LO 105.0f
+#define SWEEP_Q2_HI 170.0f
 #define SWEEP_Q3_LO  60.0f
 #define SWEEP_Q3_HI 100.0f
 #define SWEEP_Q4_LO  55.0f
@@ -135,7 +135,7 @@ typedef struct
 static Servo_t g_servos[SERVO_COUNT] =
 {
   SERVO_ENTRY(TIM_CHANNEL_1,  -1,  0,  SERVO_HOME_DEG,  0.0f, 180.0f),  /* Q1 底座 */
-  SERVO_ENTRY(TIM_CHANNEL_2,  -1,  0,  SERVO_HOME_DEG,  0.0f, 120.0f),  /* Q2 大臂 */
+  SERVO_ENTRY(TIM_CHANNEL_2,  -1,  0,  120.0f,  96.0f, 176.0f),  /* Q2 大臂 */
   SERVO_ENTRY(TIM_CHANNEL_3,  +1,  0,  SERVO_HOME_DEG,  0.0f, 100.0f),  /* Q3 小臂 */
   SERVO_ENTRY(TIM_CHANNEL_4,  +1,  0,  SERVO_HOME_DEG,  0.0f, 115.0f),  /* Q4 夹爪 */
 };
