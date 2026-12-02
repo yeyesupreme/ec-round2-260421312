@@ -902,21 +902,6 @@ void App_GetLimit(uint8_t idx, float *lo, float *hi)
   *hi = g_servos[idx].limit_max_deg;
 }
 
-void App_HomeCenter(void)
-{
-  uint8_t i;
-  for (i = 0U; i < SERVO_COUNT; i++)
-  {
-    (void)Servo_SetJointAngle(i, SERVO_HOME_DEG);
-  }
-  g_manual_hold = 1U;
-}
-
-void App_ToggleEstop(void)
-{
-  g_proto_estop = (g_proto_estop != 0U) ? 0U : 1U;
-}
-
 uint8_t App_IsEstop(void)
 {
   return g_proto_estop;

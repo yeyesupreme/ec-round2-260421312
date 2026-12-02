@@ -61,8 +61,6 @@ void Error_Handler(void);
 void    App_SetJointAngle(uint8_t idx, float deg);
 float   App_GetJointAngle(uint8_t idx);
 void    App_GetLimit(uint8_t idx, float *lo, float *hi);
-void    App_HomeCenter(void);
-void    App_ToggleEstop(void);
 uint8_t App_IsEstop(void);
 void    App_SetManualHold(uint8_t on);
 

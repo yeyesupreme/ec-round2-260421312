@@ -29,7 +29,7 @@
 #define JOY_DEADBAND        0.12f    /* 死区 12%，防手抖 */
 #define JOY_AVG             4U       /* 每通道平均 4 次 */
 #define JOY_BOOT_SILENT_MS  1000U    /* 上电先静默 1 秒记中位 */
-#define JOY_LONG_PRESS_MS   2000U    /* 长按 2 秒判定 */
+#define JOY_BOTH_PRESS_MS   100U     /* 两个按键同时按住 100ms 才切自动，防误碰 */
 #define JOY_TICK_MS         20U
 #define JOY_DT_S            ((float)JOY_TICK_MS / 1000.0f)
 #define JOY_ADC_TIMEOUT     20000U   /* ADC 轮询上限，防卡死 */
@@ -46,10 +46,8 @@ static uint16_t s_boot_min[4] = {4095U, 4095U, 4095U, 4095U};
 static uint16_t s_boot_max[4] = {0U, 0U, 0U, 0U};
 static uint8_t  s_axis_bad[4] = {0U, 0U, 0U, 0U};
 static uint8_t  s_boot_checked = 0U;
-static uint8_t  s_a_last   = 1U;
-static uint8_t  s_b_last   = 1U;
-static uint8_t  s_a_long   = 0U;
-static uint32_t s_a_tick   = 0U;
+static uint8_t  s_both_pressed = 0U;   /* 两键同按状态机：0松开 1计时中 2已切换 */
+static uint32_t s_both_tick    = 0U;   /* 两键同按的计时起点 */
 
 /* ADC1 初始化：时钟、引脚、采样时间、上电校准 */
 static void Joy_AdcInit(void)
@@ -128,38 +126,31 @@ static float Joy_Norm(int32_t raw, uint16_t mid)
   return 0.0f;
 }
 
-/* 按键：SW-A 短按回中、长按重标中位；SW-B 翻转急停 */
+/* 两个摇杆按键同时按住 100ms：切回自动演示模式。
+ * 单按任意一个键不起作用——原来的回中/重标中位/急停功能已全部取消。 */
 static void Joy_KeyTask(uint32_t now)
 {
   uint8_t a = (HAL_GPIO_ReadPin(JOY_SW_PORT, JOY_SW_A_PIN) == GPIO_PIN_RESET) ? 0U : 1U;
   uint8_t b = (HAL_GPIO_ReadPin(JOY_SW_PORT, JOY_SW_B_PIN) == GPIO_PIN_RESET) ? 0U : 1U;
-  uint8_t i;
 
-  if ((a == 0U) && (s_a_last == 1U))
+  if ((a == 0U) && (b == 0U))
   {
-    s_a_tick = now;
-    s_a_long = 0U;
-  }
-  else if ((a == 0U) && (s_a_long == 0U) && ((now - s_a_tick) >= JOY_LONG_PRESS_MS))
-  {
-    s_a_long = 1U;
-    for (i = 0U; i < 4U; i++) { s_mid[i] = s_raw[i]; }
-  }
-  else if ((a == 1U) && (s_a_last == 0U))
-  {
-    if (s_a_long == 0U)
+    /* 两键同时按住：计时，到 100ms 切一次自动（按住不放只切一次） */
+    if (s_both_pressed == 0U)
     {
-      App_HomeCenter();
-      for (i = 0U; i < 4U; i++) { s_deg[i] = 90.0f; }
+      s_both_pressed = 1U;
+      s_both_tick = now;
+    }
+    else if ((s_both_pressed == 1U) && ((now - s_both_tick) >= JOY_BOTH_PRESS_MS))
+    {
+      App_SetManualHold(0U);     /* 0 = 恢复自动往复 */
+      s_both_pressed = 2U;       /* 2 = 本次已切过，等松开才复位 */
     }
   }
-  s_a_last = a;
-
-  if ((b == 0U) && (s_b_last == 1U))
+  else
   {
-    App_ToggleEstop();
+    s_both_pressed = 0U;         /* 松开任一键就复位 */
   }
-  s_b_last = b;
 }
 
 /* 把四路目标角打包成 0x20 帧交给协议层，和电脑发来的格式完全一样 */
