@@ -47,6 +47,7 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Src/mpu6050.c
+    Core/Src/sw_i2c.c
     Core/Src/trajectory.c
     Core/Src/protocol.c
     Core/Src/joystick.c

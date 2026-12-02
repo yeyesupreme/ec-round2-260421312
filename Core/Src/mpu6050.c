@@ -7,6 +7,7 @@
   ******************************************************************************
   */
 #include "mpu6050.h"
+#include "sw_i2c.h"
 #include <math.h>
 
 #define MPU_RAD_TO_DEG          57.2957795f
@@ -32,17 +33,20 @@ uint8_t MPU6050_GetAddr(void)
 static HAL_StatusTypeDef MPU6050_WriteReg(I2C_HandleTypeDef *hi2c, uint8_t reg,
                                           uint8_t val, uint32_t timeout_ms)
 {
-  return HAL_I2C_Mem_Write(hi2c, s_dev_addr, reg,
-                           I2C_MEMADD_SIZE_8BIT, &val, 1U, timeout_ms);
+  (void)hi2c;        /* 软件 I2C 不依赖硬件句柄 */
+  (void)timeout_ms;  /* 软件 I2C 时序固定 */
+  return SW_I2C_MemWrite(s_dev_addr, reg, val);
 }
 
 HAL_StatusTypeDef MPU6050_Probe(I2C_HandleTypeDef *hi2c, uint32_t timeout_ms)
 {
   uint8_t who = 0U;
 
+  (void)hi2c;
+  (void)timeout_ms;
+
   /* 1. 先确认总线上确实是该器件（《注意事项》5-4） */
-  if (HAL_I2C_Mem_Read(hi2c, s_dev_addr, MPU6050_REG_WHO_AM_I,
-                       I2C_MEMADD_SIZE_8BIT, &who, 1U, timeout_ms) != HAL_OK)
+  if (SW_I2C_MemRead(s_dev_addr, MPU6050_REG_WHO_AM_I, &who, 1U) != HAL_OK)
   {
     return HAL_ERROR;
   }
@@ -71,8 +75,11 @@ HAL_StatusTypeDef MPU6050_ReadRaw(I2C_HandleTypeDef *hi2c, uint32_t timeout_ms,
 {
   uint8_t buf[MPU6050_RAW_LEN];
 
-  if (HAL_I2C_Mem_Read(hi2c, s_dev_addr, MPU6050_REG_ACCEL_XOUT_H,
-                       I2C_MEMADD_SIZE_8BIT, buf, MPU6050_RAW_LEN, timeout_ms) != HAL_OK)
+  (void)hi2c;
+  (void)timeout_ms;
+
+  if (SW_I2C_MemRead(s_dev_addr, MPU6050_REG_ACCEL_XOUT_H,
+                     buf, MPU6050_RAW_LEN) != HAL_OK)
   {
     return HAL_ERROR;
   }

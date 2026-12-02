@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include "joystick.h"
 #include "mpu6050.h"
+#include "sw_i2c.h"
 #include "trajectory.h"
 #include "protocol.h"
 /* USER CODE END Includes */
@@ -186,7 +187,6 @@ static float    g_last_target_deg[SERVO_COUNT] =
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
-static void T4_BusReset(void);
 static void T4_ScanBus(void);
 static void T4_SelectAddr(void);
 /* USER CODE END PFP */
@@ -396,48 +396,14 @@ static void T4_Recover(void)
   printf("[传感器] 已恢复\r\n");
 }
 
-/* I2C 总线卡死时，手动打几个时钟把总线救回来 */
-static void T4_BusReset(void)
-{
-  GPIO_InitTypeDef gpio = {0};
-  uint8_t  i;
-  volatile uint32_t d;
-
-  HAL_I2C_DeInit(&hi2c1);
-  gpio.Pin   = GPIO_PIN_6 | GPIO_PIN_7;
-  gpio.Mode  = GPIO_MODE_OUTPUT_OD;
-  gpio.Speed = GPIO_SPEED_FREQ_HIGH;
-  HAL_GPIO_Init(GPIOB, &gpio);
-
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6 | GPIO_PIN_7, GPIO_PIN_SET);
-  for (d = 0U; d < 60U; d++) { }
-  for (i = 0U; i < 9U; i++)
-  {
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_RESET);
-    for (d = 0U; d < 60U; d++) { }
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
-    for (d = 0U; d < 60U; d++) { }
-  }
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
-  for (d = 0U; d < 60U; d++) { }
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
-  for (d = 0U; d < 60U; d++) { }
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET);
-  for (d = 0U; d < 60U; d++) { }
-
-  __HAL_RCC_I2C1_FORCE_RESET();
-  __HAL_RCC_I2C1_RELEASE_RESET();
-  MX_I2C1_Init();
-}
-
-/* 扫一遍 I2C 地址，找出传感器挂在 0x68 还是 0x69 */
+/* 扫一遍 I2C 地址，找出传感器挂在 0x68 还是 0x69（走软件模拟 I2C） */
 static void T4_ScanBus(void)
 {
   uint8_t addr;
-  T4_BusReset();
+  SW_I2C_Init();
   for (addr = 0x08U; addr <= 0x77U; addr++)
   {
-    if (HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)((uint16_t)addr << 1), 1U, 5U) == HAL_OK)
+    if (SW_I2C_IsDeviceReady((uint16_t)((uint16_t)addr << 1), 1U, 5U) == HAL_OK)
     {
       if (addr == 0x68U || addr == 0x69U) g_mpu_addr7 = addr;
     }
