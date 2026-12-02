@@ -31,6 +31,7 @@
 #define JOY_BOOT_SILENT_MS  1000U    /* 上电先静默 1 秒记中位 */
 #define JOY_AUTO_PRESS_MS   100U     /* 双键按住 100ms：切自动演示 */
 #define JOY_RECAL_PRESS_MS  2000U    /* 双键按住 2 秒：重标中位 */
+#define JOY_IDLE_AUTO_MS    5000U    /* 摇杆静止 5 秒：自动回到自动演示 */
 #define JOY_TICK_MS         20U
 #define JOY_DT_S            ((float)JOY_TICK_MS / 1000.0f)
 #define JOY_ADC_TIMEOUT     20000U   /* ADC 轮询上限，防卡死 */
@@ -50,6 +51,7 @@ static uint8_t  s_boot_checked = 0U;
 static uint8_t  s_both_pressed = 0U;   /* 两键同按状态机：0松开 1计时 2已切自动 3已标中位 */
 static uint32_t s_both_tick    = 0U;   /* 两键同按的计时起点 */
 static uint16_t s_mid_snap[4]  = {2048U, 2048U, 2048U, 2048U};  /* 按下瞬间记的中位快照 */
+static uint32_t s_act_tick     = 0U;   /* 最后一次推杆的时刻 */
 
 /* ADC1 初始化：时钟、引脚、采样时间、上电校准 */
 static void Joy_AdcInit(void)
@@ -321,6 +323,17 @@ void Joy_Task(uint32_t now)
 
       if (pushed != 0U) { Joy_SendTargetFrame(s_deg); }
       else              { Joy_KeepAlive(now); }
+
+      /* 手离开摇杆超过 5 秒：自动回到自动演示。
+       * 摇杆一直在动就不触发，所以手动操作时不会被打断。 */
+      if (pushed != 0U)
+      {
+        s_act_tick = now;
+      }
+      else if ((now - s_act_tick) >= JOY_IDLE_AUTO_MS)
+      {
+        App_SetManualHold(0U);
+      }
     }
   }
 }
