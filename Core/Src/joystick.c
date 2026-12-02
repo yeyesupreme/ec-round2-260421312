@@ -19,9 +19,6 @@
 #define JOY_ADC           ADC1
 #define JOY_GPIO_PORT     GPIOA
 #define JOY_ADC_PINS      (GPIO_PIN_1 | GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_4)
-#define JOY_SW_PORT       GPIOB
-#define JOY_SW_A_PIN      GPIO_PIN_12     /* 左摇杆按键 */
-#define JOY_SW_B_PIN      GPIO_PIN_13     /* 右摇杆按键 */
 #define JOY_CH_FIRST      1U              /* PA1 = ADC 通道 1 */
 
 /* 可调参数 */
@@ -29,8 +26,6 @@
 #define JOY_DEADBAND        0.12f    /* 死区 12%，防手抖 */
 #define JOY_AVG             4U       /* 每通道平均 4 次 */
 #define JOY_BOOT_SILENT_MS  1000U    /* 上电先静默 1 秒记中位 */
-#define JOY_AUTO_PRESS_MS   100U     /* 双键按住 100ms：切自动演示 */
-#define JOY_RECAL_PRESS_MS  2000U    /* 双键按住 2 秒：重标中位 */
 #define JOY_IDLE_AUTO_MS    5000U    /* 摇杆静止 5 秒：自动回到自动演示 */
 #define JOY_TICK_MS         20U
 #define JOY_DT_S            ((float)JOY_TICK_MS / 1000.0f)
@@ -48,9 +43,6 @@ static uint16_t s_boot_min[4] = {4095U, 4095U, 4095U, 4095U};
 static uint16_t s_boot_max[4] = {0U, 0U, 0U, 0U};
 static uint8_t  s_axis_bad[4] = {0U, 0U, 0U, 0U};
 static uint8_t  s_boot_checked = 0U;
-static uint8_t  s_both_pressed = 0U;   /* 两键同按状态机：0松开 1计时 2已切自动 3已标中位 */
-static uint32_t s_both_tick    = 0U;   /* 两键同按的计时起点 */
-static uint16_t s_mid_snap[4]  = {2048U, 2048U, 2048U, 2048U};  /* 按下瞬间记的中位快照 */
 static uint32_t s_act_tick     = 0U;   /* 最后一次推杆的时刻 */
 
 /* ADC1 初始化：时钟、引脚、采样时间、上电校准 */
@@ -60,17 +52,11 @@ static void Joy_AdcInit(void)
   uint32_t i;
 
   __HAL_RCC_GPIOA_CLK_ENABLE();
-  __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_ADC1_CLK_ENABLE();
 
   gpio.Pin  = JOY_ADC_PINS;
   gpio.Mode = GPIO_MODE_ANALOG;
   HAL_GPIO_Init(JOY_GPIO_PORT, &gpio);
-
-  gpio.Pin  = JOY_SW_A_PIN | JOY_SW_B_PIN;
-  gpio.Mode = GPIO_MODE_INPUT;
-  gpio.Pull = GPIO_PULLUP;
-  HAL_GPIO_Init(JOY_SW_PORT, &gpio);
 
   /* ADC 时钟 = PCLK2/6 = 12MHz */
   RCC->CFGR &= ~RCC_CFGR_ADCPRE;
@@ -128,47 +114,6 @@ static float Joy_Norm(int32_t raw, uint16_t mid)
   if (v >  JOY_DEADBAND) return (v - JOY_DEADBAND) / (1.0f - JOY_DEADBAND);
   if (v < -JOY_DEADBAND) return (v + JOY_DEADBAND) / (1.0f - JOY_DEADBAND);
   return 0.0f;
-}
-
-/* 两个摇杆按键同时按住：短按切自动，长按重标中位。单按任一键无反应。
- * 按下瞬间先记一份摇杆位置快照，2 秒后才写回中位——避免按按钮时手碰歪摇杆标错。 */
-static void Joy_KeyTask(uint32_t now)
-{
-  uint8_t a = (HAL_GPIO_ReadPin(JOY_SW_PORT, JOY_SW_A_PIN) == GPIO_PIN_RESET) ? 0U : 1U;
-  uint8_t b = (HAL_GPIO_ReadPin(JOY_SW_PORT, JOY_SW_B_PIN) == GPIO_PIN_RESET) ? 0U : 1U;
-  uint8_t i;
-
-  if ((a == 0U) && (b == 0U))
-  {
-    if (s_both_pressed == 0U)
-    {
-      /* 刚按下：记时间 + 记中位快照（此时手还没碰歪摇杆） */
-      s_both_pressed = 1U;
-      s_both_tick = now;
-      for (i = 0U; i < 4U; i++) { s_mid_snap[i] = s_raw[i]; }
-    }
-    else if ((s_both_pressed == 1U) && ((now - s_both_tick) >= JOY_AUTO_PRESS_MS))
-    {
-      App_SetManualHold(0U);     /* 0 = 恢复自动往复 */
-      s_both_pressed = 2U;
-    }
-    else if ((s_both_pressed == 2U) && ((now - s_both_tick) >= JOY_RECAL_PRESS_MS))
-    {
-      /* 按住满 2 秒：把快照写回中位，重新归零 */
-      for (i = 0U; i < 4U; i++) { s_mid[i] = s_mid_snap[i]; }
-      s_both_pressed = 3U;
-    }
-  }
-  else
-  {
-    if (s_both_pressed != 0U)
-    {
-      /* 刚松开：把目标角同步到当前实际角度，
-       * 避免按键时碰歪摇杆留下的偏差在下一拍立刻推动舵机 */
-      for (i = 0U; i < 4U; i++) { s_deg[i] = App_GetJointAngle(i); }
-    }
-    s_both_pressed = 0U;         /* 松开任一键就复位 */
-  }
 }
 
 /* 把四路目标角打包成 0x20 帧交给协议层，和电脑发来的格式完全一样 */
@@ -283,23 +228,12 @@ void Joy_Task(uint32_t now)
     }
   }
 
-  /* 4. 归一化、按键、积分成目标角 */
+  /* 4. 归一化、积分成目标角 */
   {
     float n[4];
     for (i = 0U; i < 4U; i++)
     {
       n[i] = (s_axis_bad[i] != 0U) ? 0.0f : Joy_Norm((int32_t)sum[i], s_mid[i]);
-    }
-
-    Joy_KeyTask(now);
-
-    /* 两键手势期间（切自动 / 重标中位）按按钮必然碰歪摇杆，
-     * 此时若照常发 0x20 帧，Proto_OnTarget 会把 g_manual_hold 立刻改回 1，
-     * 刚切好的自动模式当场被撤销——所以手势期间只发心跳，不发目标。 */
-    if (s_both_pressed != 0U)
-    {
-      Joy_KeepAlive(now);
-      return;
     }
 
     if (App_IsEstop() == 0U)

@@ -1,8 +1,9 @@
 /**
   * @file    joystick.h
   * @brief   双摇杆输入（ADC 直接读取）
-  * 接线：左摇杆 VRx->PA1 VRy->PA2 SW->PB12；右摇杆 VRx->PA3 VRy->PA4 SW->PB13
-  * 映射：PA1->Q1底座  PA2->Q2大臂  PA3->Q3小臂  PA4->Q4夹爪
+ * 接线：左摇杆 VRx->PA1 VRy->PA2；右摇杆 VRx->PA3 VRy->PA4
+ * 映射：PA1->Q1底座  PA2->Q2大臂  PA3->Q3小臂  PA4->Q4夹爪
+ * 按键不使用：推杆即手动，松手静止 5 秒自动回到自动演示。
   */
 #ifndef __JOYSTICK_H
 #define __JOYSTICK_H
